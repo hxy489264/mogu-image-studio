@@ -1,0 +1,41 @@
+# ===== 凭证 / 登录态（严禁入库）=====
+config.json
+activation.json
+accounts.json
+accounts/
+profile/
+captures/
+
+# ===== 运行时数据 =====
+results/
+prompts.json
+characters.json
+
+# ===== 构建产物 =====
+dist/
+build/
+__pycache__/
+*.pyc
+
+# ===== 分发副本 =====
+代理版/
+
+# ===== 参考文档 =====
+skill-docs/
+
+# ===== 调试残留 =====
+probe-*.png
+probe_*.py
+shot*.png
+_ui_header.jpg
+enhance-protocol.txt
+styles.json.bak
+登录.bat
+抓包生成.bat
+probe-canvas.png
+probe-diag.png
+probe-drop-gen.png
+probe-drop-typed.png
+probe-drop-uploaded.png
+probe-menu-fail.png
+probe-menu.png

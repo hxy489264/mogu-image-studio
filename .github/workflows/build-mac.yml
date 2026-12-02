@@ -1,0 +1,59 @@
+# 采蘑菇小女孩的画坊 —— macOS 自动打包
+# 触发方式：
+#   1) GitHub 仓库页面 → Actions → Build macOS App → Run workflow（手动）
+#   2) 推送 v* 标签（如 git tag v1.0.0 && git push --tags）自动触发
+# 产物：Actions 运行页底部 Artifacts → 下载 生图工坊-macOS.zip（内含 .app）
+# 注意：PyInstaller 不支持交叉打包，必须由 macOS runner 构建；
+#       客户机首次生成图片时会自动下载 Chromium（约 120MB，仅一次）。
+
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller playwright cryptography
+
+      - name: PyInstaller 打包（windowed .app）
+        run: |
+          python -m PyInstaller --noconfirm --clean \
+            --windowed --name "生图工坊" \
+            --add-data "styles.json:." \
+            --add-data "assets:assets" \
+            --collect-all playwright \
+            --collect-all cryptography \
+            --hidden-import playwright.sync_api \
+            --hidden-import cryptography.hazmat.primitives.ciphers.aead \
+            doubao_gui.py
+          ls -la dist/
+
+      - name: 压缩 .app
+        run: |
+          cd dist
+          zip -qry "生图工坊-macOS.zip" "生图工坊.app"
+          ls -lh
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: 生图工坊-macOS
+          path: dist/生图工坊-macOS.zip
+          retention-days: 30
