@@ -22,7 +22,9 @@ on:
 
 jobs:
   build-mac:
-    runs-on: macos-latest
+    # arm64 容量紧张时改用 macos-15-intel（产物为 x86_64，
+    # Apple Silicon 经 Rosetta 2 也能运行）
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: 检出代码
