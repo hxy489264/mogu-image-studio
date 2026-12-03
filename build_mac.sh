@@ -29,7 +29,9 @@ pip install pyinstaller playwright cryptography
 echo "[3/4] PyInstaller 打包（windowed .app）..."
 python -m PyInstaller --noconfirm --clean \
   --windowed --name "生图工坊" \
+  --icon "assets/app_icon.icns" \
   --add-data "styles.json:." \
+  --add-data "bg_banner.png:." \
   --add-data "assets:assets" \
   --collect-all playwright \
   --collect-all cryptography \

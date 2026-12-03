@@ -204,6 +204,8 @@ LABEL_SYNONYMS = {
     "锚点": "anchor", "核心物件": "anchor", "空间锚点": "anchor",
     "身高": "height", "体量": "size", "氛围": "ambient", "环境氛围": "ambient",
     "纹饰": "pattern", "纹样": "pattern", "透视": "persp", "空间透视": "persp",
+    "题材": "theme", "题材体系": "theme", "世界观": "theme", "背景设定": "theme",
+    "时代背景": "theme", "故事背景": "theme",
 }
 
 
@@ -817,6 +819,11 @@ def extract(text: str, kind_override: str = None) -> dict:
         fields = _map_scenesheet(rest, labels)
     else:
         fields = _extract_generic(rest, kind, labels)
+    # 题材体系：显式「题材：」标签优先，否则从整段提示词识别，
+    # 避免粘贴新提示词后该栏仍停留在上一次的内容。
+    theme = (labels.get("theme") or "").strip() or db.detect_theme(t)
+    if theme and any(k == "题材体系" for k, _l, _v in db.TPL[kind]["fields"]):
+        fields["题材体系"] = theme
     order = [k for k, _l, _v in db.TPL[kind]["fields"]]
     matched = [(k, fields[k]) for k in order if k in fields and fields[k]]
     return {"kind": kind, "kind_label": db.TPL[kind]["label"],

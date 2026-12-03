@@ -19,7 +19,9 @@ echo [3/3] 开始打包（单文件 exe，约需 2-5 分钟）...
 "C:\Users\Administrator\AppData\Local\Programs\Python\Python313\python.exe" -m PyInstaller ^
   --noconfirm --clean --onefile --windowed ^
   --name "生图工坊" ^
+  --icon "assets/app_icon.ico" ^
   --add-data "styles.json;." ^
+  --add-data "bg_banner.png;." ^
   --add-data "assets;assets" ^
   --collect-all playwright ^
   --collect-all cryptography ^

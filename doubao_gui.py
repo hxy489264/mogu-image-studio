@@ -19,8 +19,8 @@
             凛凛），自动判定资产类别并选择资产模板（道具设定板/三视图展示板/
             单体渲染/系统光幕设定板，下拉已手选资产模板时沿用所选），提取不到的栏目按类别知识库自动补齐（结构分解部件、
             细节特写、意境诗句），asset_extract.py 本地识别，无需联网
-            「跟随左区风格库」：勾选后组装时替换模板内置画面风格段，
-            与左区选中的风格提示词组合使用
+            「跟随左区风格库」：勾选后组装结果与左区风格定义合并使用；
+            模板内置「画面风格/题材」段已剔除，画风全部交给风格定义块
             内景/外景/道具采用 2×2 四宫格多机位构图（全景/正面/侧向/特写）
   角色资产：填写角色表单 → 一键组装设定图提示词（16:9 四视图布局，
             整合自 character-asset-prompts skill）→ 直接生成或保存为角色
@@ -51,7 +51,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 # 版本号：显示在窗口标题与顶部横幅（发版时同步更新）
-APP_VERSION = "v1.0.0"
+APP_VERSION = "v1.0.1"
 
 import app_paths
 import asset_extract as ae
@@ -61,6 +61,7 @@ import drama_extract as de
 import layout_templates as ltm
 import license_manager as lm
 import smart_extract as se
+import ai_extract as ax
 import webgen as wg
 
 HERE = app_paths.data_dir()           # 可写数据目录（打包后=exe 所在目录）
@@ -106,8 +107,70 @@ def _open_in_system(path):
 STYLE_FALLBACK = Path(r"C:\Users\Administrator\Doubao\chats\2026-11-04\new-chat"
                       r"\梦源AI提示词提取\风格模板提示词.json")
 RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"]
-STYLE_TAGS = ["真人", "2D漫剧", "3D漫剧", "华丽幻想", "华丽幻想3D",
-              "华丽幻想仿真人", "简洁风格", "场景风格", "道具风格", "艺术风格"]
+# 风格库两级分类：大类 = 名称前缀【】，小类 = 主题语义分组
+# （例：真人大类 → 都市 / 校园 / 古代宫廷 / 玄幻修仙 / 悬疑灵异 / 科幻末世…）
+STYLE_BIGS = ["真人", "2D漫剧", "3D漫剧", "华丽幻想",
+              "艺术风格", "场景风格", "道具风格"]
+
+# 61 个共通主题 → 语义小类（真人/2D漫剧/3D漫剧 三大类的主题完全相同）
+_THEME_GROUP = {}
+for _n in ("都市生活电影风 豪门轻奢甜宠风 职场商战冷峻风 娱乐圈时尚风 "
+           "都市逆袭爽感风 都市神医鉴宝风 都市硬派动作风 家庭生活写实风 "
+           "先婚后爱温柔风 女性成长冷暖风 萌宝亲子治愈风").split():
+    _THEME_GROUP[_n] = "都市"
+for _n in ("清透校园青春风 大学校园文艺风 校园轻喜剧风 校园悬疑异能风").split():
+    _THEME_GROUP[_n] = "校园"
+for _n in ("田园生活治愈风 乡村创业现实风 乡村民俗纪实风").split():
+    _THEME_GROUP[_n] = "乡村田园"
+for _n in ("清雅古偶甜宠风 宫廷浓颜爱情风 宅院细腻情感风 江湖唯美爱情风 "
+           "宫廷宅斗暗金风 世家宅斗雅冷风 朝堂历史厚重风 乱世战争史诗风 "
+           "古代市井经营风 古装探案悬疑风").split():
+    _THEME_GROUP[_n] = "古代宫廷"
+for _n in ("写实硬派武侠风 水墨诗意武侠风").split():
+    _THEME_GROUP[_n] = "武侠"
+for _n in ("玄幻热血三维风 修仙清冷仙气风 暗黑修仙魔道风 东方神话重彩风").split():
+    _THEME_GROUP[_n] = "玄幻修仙"
+for _n in ("都市异能觉醒风 民俗灵异悬疑风 规则怪谈冷调风 中式诡异美学风").split():
+    _THEME_GROUP[_n] = "悬疑灵异"
+for _n in ("末世废土求生风 未来科幻机甲风").split():
+    _THEME_GROUP[_n] = "科幻末世"
+_THEME_GROUP["年代重生烟火风"] = "年代"
+for _n in ("韩国·都市浪漫韩剧风 韩国·财阀职场冷奢风 韩国·都市犯罪悬疑风 "
+           "日本·清透青春日漫风 日本·生活治愈日剧风 日本·热血战斗番风 "
+           "美国·商业电影都市风 美国·合家欢卡通电影风 美国·超级英雄漫画电影风 "
+           "西班牙·都市浓彩情感风 西班牙·都市悬疑惊悚风 西班牙·地中海暖阳田园风 "
+           "法国·都市文艺电影风 法国·手绘童话田园风 "
+           "英国·年代庄园典雅风 英国·冷峻侦探悬疑风 "
+           "意大利·暖色生活电影风 意大利·时装都市优雅风 "
+           "泰国·明亮青春校园风 泰国·热带民俗悬疑风").split():
+    _THEME_GROUP[_n] = "海外剧"
+
+# 小类展示顺序（大类内全部出现的组都会列出，缺省排最后）
+_SMALL_ORDER = ["全部", "都市", "校园", "乡村田园", "古代宫廷", "武侠", "玄幻修仙",
+                "悬疑灵异", "科幻末世", "年代", "海外剧", "其他"]
+
+# 早期无前缀的 5 个风格 → 归入对应大类/小类
+_NO_PREFIX_MAP = {
+    "真人古代风格": ("真人", "古代宫廷"),
+    "现代真人风格": ("真人", "都市"),
+    "国漫仙侠漫剧3D风格": ("3D漫剧", "玄幻修仙"),
+    "国漫都市漫剧3D风格": ("3D漫剧", "都市"),
+    "国漫仙侠漫剧2D风格": ("2D漫剧", "玄幻修仙"),
+}
+# 华丽幻想的三个变体前缀统一归入「华丽幻想」大类
+_PREFIX_ALIAS = {"华丽幻想3D": "华丽幻想", "华丽幻想仿真人": "华丽幻想"}
+
+
+def style_category(name):
+    """风格名 → (大类, 小类)。"""
+    m = re.match(r"【([^】]+)】(.+)", name)
+    if not m:
+        return _NO_PREFIX_MAP.get(name, ("其他", "全部"))
+    big, rest = m.group(1), m.group(2)
+    big = _PREFIX_ALIAS.get(big, big)
+    if big in ("真人", "2D漫剧", "3D漫剧"):
+        return big, _THEME_GROUP.get(rest, "其他")
+    return big, "全部"
 
 try:
     ctypes_ = __import__("ctypes")
@@ -233,7 +296,8 @@ class MushroomProgress(tk.Canvas):
         self._loop()
 
     def _load_sprite(self):
-        """加载水彩小女孩精灵；文件缺失或 Pillow/tk 桥不可用则简笔画兜底。"""
+        """加载水彩小女孩精灵 + 林间小路轨道背景；文件缺失或
+        Pillow/tk 桥不可用则简笔画兜底。"""
         try:
             from PIL import Image, ImageTk
             a = Image.open(RES / "assets" / "girl_a.png").convert("RGBA")
@@ -246,6 +310,16 @@ class MushroomProgress(tk.Canvas):
                 b.resize((w2, self.SPRITE_H), Image.LANCZOS))
         except Exception:
             self._girl_a = self._girl_b = None
+        # 轨道背景（林间小路横条，来自参考视频同款水彩场景）
+        self._track_raw = None
+        self._track_tk = None
+        self._track_size = None
+        try:
+            from PIL import Image
+            self._track_raw = Image.open(
+                RES / "assets" / "progress_track.png").convert("RGB")
+        except Exception:
+            pass
 
     def _loop(self):
         self.tick += 1
@@ -278,21 +352,24 @@ class MushroomProgress(tk.Canvas):
         w = max(self.winfo_width(), 300)
         h = max(self.winfo_height(), 60)
         gy = h - self.GROUND_PAD                      # 地面线
-        # 水彩林间背景（浅绿渐变带 + 柔光斑）
-        for col, a_, b_ in (("#f5f9ea", 0.0, 0.34), ("#e9f2d8", 0.34, 0.62),
-                            ("#dcebcb", 0.62, 1.0)):
-            self.create_rectangle(0, h * a_, w, h * b_, fill=col, outline="")
-        for fx, fy, rx, ry, col in ((0.12, 0.30, 70, 22, "#e2f0c6"),
-                                    (0.45, 0.20, 95, 26, "#eef5dd"),
-                                    (0.80, 0.32, 82, 24, "#ddefc2")):
-            x = fx * w
-            self.create_oval(x - rx, fy * h - ry, x + rx, fy * h + ry,
-                             fill=col, outline="")
-        # 草地 + 林间小路 + 石子
-        self.create_rectangle(0, gy, w, h, fill="#cfe6b4", outline="")
-        self.create_rectangle(0, gy + 5, w, gy + 15, fill="#f0e4c6", outline="")
-        for k in range(6, w, 46):
-            self.create_oval(k, gy + 8, k + 7, gy + 13, fill="#e2d3ae", outline="")
+        if self._track_raw is not None:
+            # 水彩林间小路轨道背景（按当前尺寸缓存重采样）
+            if self._track_tk is None or self._track_size != (w, h):
+                try:
+                    from PIL import Image, ImageTk
+                    im = self._track_raw.resize((w, h), Image.LANCZOS)
+                    self._track_tk = ImageTk.PhotoImage(im)
+                    self._track_size = (w, h)
+                except Exception:
+                    self._track_tk = None
+            if self._track_tk is not None:
+                self.create_image(0, 0, image=self._track_tk, anchor="nw")
+        if self._track_tk is None:
+            # 兜底：矢量草地背景
+            self.create_rectangle(0, gy, w, h, fill="#cfe6b4", outline="")
+            self.create_rectangle(0, gy + 5, w, gy + 15, fill="#f0e4c6", outline="")
+            for k in range(6, w, 46):
+                self.create_oval(k, gy + 8, k + 7, gy + 13, fill="#e2d3ae", outline="")
         # 蘑菇（均布；被小人采走的只留残桩）
         n = 12
         girl_x = 30 + self.frac * (w - 130)
@@ -1027,10 +1104,27 @@ class App:
 
     def __init__(self, root: tk.Tk):
         self.root = root
+        self.selftest_mode = "--selftest" in sys.argv   # 自测模式：不弹交互窗
         root.title("采蘑菇小女孩的画坊 " + APP_VERSION)
         root.geometry("1280x920")
         root.minsize(1120, 800)
+        # 新启动图标：任务栏用 ico，标题栏/其他平台用 PNG
+        try:
+            ico = app_paths.resource("assets/app_icon.ico")
+            if ico.exists() and sys.platform == "win32":
+                root.iconbitmap(str(ico))
+            png = app_paths.resource("assets/app_icon.png")
+            if png.exists():
+                self._icon_photo = tk.PhotoImage(file=str(png))
+                root.iconphoto(True, self._icon_photo)
+        except Exception:
+            pass
         self.q = queue.Queue()
+        self._ai_busy_groups = set()   # 正在识别的板块（各板块按钮互不干涉）
+        # AI 常驻识别线程：playwright 对象绑定创建线程，所有 AI 浏览器操作
+        # 都在 _ai_loop 里执行；浏览器常驻，每个对话账号只开一次、登录一次
+        self._ai_q = queue.Queue()
+        threading.Thread(target=self._ai_loop, daemon=True).start()
         self.running = False
         self.files = []
         self.styles = load_styles()
@@ -1070,26 +1164,45 @@ class App:
         st.configure("Panel.TLabel", background=self.BG_PANEL)
         st.configure("Panel.Soft.TLabel", background=self.BG_PANEL,
                      foreground=self.INK_SOFT)
-        # 按钮
-        st.configure("TButton", background="#efe7d2", foreground=self.INK,
-                     bordercolor=self.BORDER, darkcolor="#d9cdb0",
-                     lightcolor="#f7f1e0", relief="raised", focalthickness=0,
-                     padding=(10, 4))
-        st.map("TButton", background=[("pressed", "#e0d6bd"),
-                                      ("active", "#f7f0da")],
+        # 按钮：扁平奶油底 + 细木边 + 明显悬停反馈，去掉老式凸起边框
+        st.configure("TButton", background="#f3ead4", foreground=self.INK,
+                     bordercolor="#cbb894", darkcolor="#e2d5b6",
+                     lightcolor="#fbf6e8", relief="flat", borderwidth=1,
+                     focalthickness=0, padding=(13, 6),
+                     font=(_UI_FONT, 9))
+        st.map("TButton", background=[("pressed", "#dfd0ad"),
+                                      ("active", "#fbf2dc")],
+               bordercolor=[("active", self.WOOD)],
                foreground=[("disabled", "#b0a48c")])
+        # 次要按钮：更轻的木色，用于「清空/移除」这类低风险操作
+        st.configure("Soft.TButton", background="#faf4e6",
+                     foreground=self.WOOD_DK, bordercolor="#d8c8a8",
+                     relief="flat", borderwidth=1, padding=(10, 5),
+                     font=(_UI_FONT, 9))
+        st.map("Soft.TButton", background=[("pressed", "#e9dcc0"),
+                                           ("active", "#fffaf0")],
+               foreground=[("disabled", "#b0a48c")])
+        # 主按钮：蘑菇红，加大内边距与字重，像童话绘本里的糖果按钮
         st.configure("Accent.TButton", background=self.RED,
-                     foreground="#fffdf5", font=(_UI_FONT, 10, "bold"),
-                     padding=(18, 6))
-        st.map("Accent.TButton", background=[("pressed", "#a93e3b"),
+                     foreground="#fffdf8", font=(_UI_FONT, 10, "bold"),
+                     bordercolor="#8f302d", darkcolor="#8f302d",
+                     lightcolor=self.RED_HV, relief="flat", borderwidth=1,
+                     padding=(18, 8))
+        st.map("Accent.TButton", background=[("pressed", "#8f302d"),
                                              ("active", self.RED_HV),
-                                             ("disabled", "#ddb0ae")],
+                                             ("disabled", "#d9b3b1")],
+               bordercolor=[("active", "#7d2825")],
                foreground=[("disabled", "#f7e4e3")])
+        # 次主按钮：森林绿，和红色主按钮形成明确层级
         st.configure("Green.TButton", background=self.GREEN,
-                     foreground="#fffdf5", font=(_UI_FONT, 9, "bold"))
+                     foreground="#fffdf8", font=(_UI_FONT, 9, "bold"),
+                     bordercolor="#5e7d4b", darkcolor="#5e7d4b",
+                     lightcolor="#9dc084", relief="flat", borderwidth=1,
+                     padding=(15, 7))
         st.map("Green.TButton", background=[("pressed", self.GREEN_DK),
-                                            ("active", "#7ea565"),
+                                            ("active", "#88ad70"),
                                             ("disabled", "#b7c9a4")],
+               bordercolor=[("active", "#526d42")],
                foreground=[("disabled", "#eef3e5")])
         # 单选/复选
         for k in ("TRadiobutton", "TCheckbutton"):
@@ -1111,6 +1224,12 @@ class App:
                      bordercolor=self.BORDER, lightcolor=self.BG_INPUT,
                      darkcolor=self.BORDER)
         st.map("TEntry", lightcolor=[("focus", self.GREEN)])
+        # AI 补全字段：淡紫底 + 紫字，和普通规则识别字段一眼区分
+        st.configure("AI.TEntry", fieldbackground="#efe6f5",
+                     foreground="#6b3fa0", insertcolor="#6b3fa0",
+                     bordercolor="#b79ad4", lightcolor="#efe6f5",
+                     darkcolor="#b79ad4")
+        st.map("AI.TEntry", lightcolor=[("focus", "#9b6fc7")])
         st.configure("TCombobox", fieldbackground=self.BG_INPUT,
                      background="#efe7d2", foreground=self.INK,
                      arrowcolor=self.WOOD_DK, bordercolor=self.BORDER,
@@ -1170,19 +1289,30 @@ class App:
         # ===== 左侧：风格收集册 =====
         left = ttk.Frame(main)
         left.pack(side="left", fill="y", padx=(10, 6), pady=8)
+        # 左区上下严格对半分：上=风格收集册，下=工作日志（uniform 保证等分）
+        left.grid_rowconfigure(0, weight=1, uniform="leftsplit")
+        left.grid_rowconfigure(1, weight=1, uniform="leftsplit")
+        left.grid_columnconfigure(0, weight=1)
 
         # —— 风格收集册 ——
         style_box = ttk.LabelFrame(left, text=" 🎨 风格收集册（选中即套用画风） ")
-        style_box.pack(fill="both", expand=True)
-        tags = ttk.Frame(style_box, style="Panel.TFrame")
-        tags.pack(fill="x", padx=6, pady=(6, 2))
-        self.tag_var = tk.StringVar(value="全部")
-        # 10+ 个标签分两行网格排布，避免左侧栏被撑宽挤压右区
-        for i, t in enumerate(["全部"] + STYLE_TAGS):
-            ttk.Radiobutton(tags, text=t, value=t, variable=self.tag_var,
-                            style="Panel.TRadiobutton",
-                            command=self.refresh_styles).grid(
-                                row=i // 6, column=i % 6, sticky="w", padx=(0, 4))
+        style_box.grid(row=0, column=0, sticky="nsew", pady=(0, 3))
+        # 两级分类导航：大类 → 小类（替代原「全部+标签」单选堆）
+        cats = ttk.Frame(style_box, style="Panel.TFrame")
+        cats.pack(fill="x", padx=6, pady=(6, 2))
+        self.big_var = tk.StringVar(value="真人")
+        self.small_var = tk.StringVar(value="全部")
+        ttk.Label(cats, text="大类", style="Panel.TLabel").pack(side="left")
+        big_cb = ttk.Combobox(cats, textvariable=self.big_var, width=9,
+                              values=STYLE_BIGS, state="readonly")
+        big_cb.pack(side="left", padx=(4, 12))
+        ttk.Label(cats, text="小类", style="Panel.TLabel").pack(side="left")
+        self.small_cb = ttk.Combobox(cats, textvariable=self.small_var, width=9,
+                                     values=["全部"], state="readonly")
+        self.small_cb.pack(side="left", padx=(4, 0))
+        big_cb.bind("<<ComboboxSelected>>", self._on_big_change)
+        self.small_cb.bind("<<ComboboxSelected>>",
+                           lambda _e: self.refresh_styles())
         srow = ttk.Frame(style_box, style="Panel.TFrame")
         srow.pack(fill="x", padx=6, pady=(2, 4))
         ttk.Label(srow, text="搜索", style="Panel.TLabel").pack(side="left")
@@ -1191,7 +1321,7 @@ class App:
         ent.pack(side="left", fill="x", expand=True, padx=(4, 0))
         ent.bind("<KeyRelease>", lambda _e: self.refresh_styles())
         self.style_list = tk.Listbox(
-            style_box, width=32, height=9, exportselection=False,
+            style_box, width=32, height=15, exportselection=False,
             font=(_UI_FONT, 9), relief="flat",
             background=self.BG_INPUT, foreground=self.INK,
             selectbackground=self.GREEN_LT, selectforeground=self.GREEN_DK,
@@ -1212,121 +1342,49 @@ class App:
         self.style_count = ttk.Label(brow, text="", style="Panel.Soft.TLabel")
         self.style_count.pack(side="left", padx=(10, 0))
 
+        # —— 工作日志：左区下半部分（与风格册等高对半分） ——
+        logbox = ttk.LabelFrame(left, text=" 🌱 工作日志 ")
+        logbox.grid(row=1, column=0, sticky="nsew", pady=(3, 0))
+        self.log = scrolledtext.ScrolledText(logbox, height=7, state="disabled",
+                                             font=("Consolas", 9), wrap="word",
+                                             background=self.BG_PAPER,
+                                             foreground="#6b5a44",
+                                             relief="flat",
+                                             highlightthickness=0)
+        self.log.pack(fill="both", expand=True, padx=2, pady=2)
+
         # ===== 右侧：功能区 =====
         right = ttk.Frame(main)
         right.pack(side="left", fill="both", expand=True)
 
-        # 模式切换行
-        mrow = ttk.Frame(right)
-        mrow.pack(fill="x", padx=12, pady=(8, 0))
-        ttk.Label(mrow, text="模式：").pack(side="left")
-        self.mode = tk.StringVar(value="normal")
-        ttk.Radiobutton(mrow, text="普通生图", value="normal", variable=self.mode,
-                        command=self.switch_mode).pack(side="left")
-        ttk.Radiobutton(mrow, text="剧集模板（人物/场景/道具）", value="drama",
-                        variable=self.mode,
-                        command=self.switch_mode).pack(side="left", padx=(8, 0))
-        ttk.Radiobutton(mrow, text="角色资产（设定图四视图）", value="char", variable=self.mode,
-                        command=self.switch_mode).pack(side="left", padx=(8, 0))
+        # 采到的图列表（置顶：生成结果第一时间可见）
+        lst = ttk.LabelFrame(right, text=" 🖼️ 采到的图（双击打开） ")
+        lst.pack(fill="x", padx=12, pady=(8, 2))
+        self.listbox = tk.Listbox(lst, height=3, font=(_UI_FONT, 9),
+                                  relief="flat", background=self.BG_INPUT,
+                                  foreground=self.INK,
+                                  selectbackground=self.GREEN_LT,
+                                  selectforeground=self.GREEN_DK,
+                                  highlightthickness=1,
+                                  highlightbackground=self.BORDER,
+                                  highlightcolor=self.GREEN, activestyle="none")
+        self.listbox.pack(fill="x", padx=2, pady=2)
+        self.listbox.bind("<Double-Button-1>", lambda _e: self.open_selected())
+
+        # 模式已精简（2026-12 用户要求）：只保留「剧集资产」——
+        # 普通生图与角色资产（设定图四视图）功能整体取消，
+        # 预设行/批量模式/角色表单一并移除。变量兼容保留供旧逻辑引用。
+        self.mode = tk.StringVar(value="drama")
         self.batch = tk.BooleanVar(value=False)
-        self.batch_cb = ttk.Checkbutton(mrow, text="批量模式（每行一条，忽略数量）",
-                                        variable=self.batch)
-        self.batch_cb.pack(side="left", padx=(16, 0))
-
-        # 预设行（普通模式显示）
-        self.prow = ttk.Frame(right)
-        prow = self.prow
-        prow.pack(fill="x", padx=12, pady=(6, 0))
-        ttk.Label(prow, text="预设：").pack(side="left")
-        self.preset = ttk.Combobox(prow, width=22, state="readonly")
-        self.preset.pack(side="left", padx=(4, 6))
-        ttk.Button(prow, text="载入", width=6, command=self.load_preset).pack(side="left")
-        ttk.Button(prow, text="存为预设", width=8, command=self.save_preset).pack(side="left", padx=(6, 0))
-        ttk.Button(prow, text="删除", width=6, command=self.del_preset).pack(side="left", padx=(6, 14))
-        ttk.Label(prow, text="图片命名").pack(side="left")
-        self.name_entry = ttk.Entry(prow, width=10)
-        self.name_entry.pack(side="left", padx=(4, 0))
-        self._soft("（如：张三，下载自动改名）", prow).pack(side="left", padx=(2, 0))
-
-        # 角色表单（默认隐藏，放在预设行与提示词之间）
         _lvals, _llabels = ltm.choices()
         self.layout_cb_index = tk.IntVar(value=0)
-        self.char_frame = ttk.LabelFrame(right, text=" 🧒 角色表单（填关键项即可，其余留空） ")
-        grid = ttk.Frame(self.char_frame, style="Panel.TFrame")
-        grid.pack(fill="x", padx=6, pady=(4, 2))
-        self.fields = {}
-        spec = [
-            ("name", "角色名称", "entry", "林岚"),
-            ("gender", "性别", ("combo", cb.GENDERS), ""),
-            ("age", "年龄段", "entry", "38岁"),
-            ("occupation", "身份/职业", "entry", "骑士"),
-            ("physique", "体型", "entry", ""),
-            ("hair", "发型发色", "entry", "深棕色编发"),
-            ("face", "面部特征", "entry", "左眉有一道愈合旧疤"),
-            ("expression", "表情气质", "entry", "表情沉静"),
-            ("outfit", "服装描述", "wide", "结构实用的钢制盔甲与酒红色披风"),
-            ("color", "服装主色", "entry", "酒红"),
-            ("accessories", "配饰/道具（含左右）", "wide", "角色自身左腰佩一把带鞘长剑"),
-            ("background", "背景/场景（留空=浅灰棚拍）", "entry", ""),
-            ("style", "画风", ("combo", cb.STYLES), ""),
-            ("style_custom", "自定义画风描述", "entry", ""),
-            ("intensity", "设计强度", ("combo", cb.INTENSITIES), ""),
-            ("extra", "补充要求", "entry", ""),
-        ]
-        for i, (key, label, kind, sample) in enumerate(spec):
-            r_, c_ = divmod(i, 2)
-            ttk.Label(grid, text=label, style="Panel.TLabel").grid(
-                row=r_, column=c_ * 2, sticky="e", padx=(0, 4), pady=2)
-            if kind in ("entry", "wide"):
-                wgt = ttk.Entry(grid, width=(36 if kind == "wide" else 20))
-                if sample:
-                    wgt.insert(0, sample)
-            else:
-                wgt = ttk.Combobox(grid, width=(34 if kind == "wide" else 18),
-                                   values=kind[1], state="readonly")
-            wgt.grid(row=r_, column=c_ * 2 + 1, sticky="w", pady=2)
-            self.fields[key] = wgt
-        for c_ in (1, 3):
-            grid.columnconfigure(c_, weight=1)
-        self.fields["style"].set("电影感3D")
-        self.fields["intensity"].set("鲜明")
 
-        # 组装按钮行
-        arow = ttk.Frame(self.char_frame, style="Panel.TFrame")
-        arow.pack(fill="x", padx=6, pady=(2, 4))
-        ttk.Button(arow, text="粘贴识别填表", command=self.paste_extract).pack(side="left")
-        self._soft("← 先在外部复制一段人物描述，点此自动识别并填写（再点①组装）",
-                   arow, panel=True).pack(side="left", padx=(8, 0))
-        ttk.Button(arow, text="① 组装角色提示词", style="Green.TButton",
-                   command=self.assemble_character).pack(side="left", padx=(12, 0))
-        self.char_stat = ttk.Label(arow, text="", style="Panel.Soft.TLabel")
-        self.char_stat.pack(side="left", padx=(10, 0))
-        self.follow_char = tk.BooleanVar(value=True)
-        ttk.Checkbutton(arow, text="跟随左区风格库", style="Panel.TCheckbutton",
-                        variable=self.follow_char).pack(side="right")
-        self.layout_char_cb = ttk.Combobox(arow, width=22, state="readonly", values=_llabels)
-        self.layout_char_cb.current(0)
-        self.layout_char_cb.pack(side="right", padx=(8, 10))
-        self.layout_char_cb.bind("<<ComboboxSelected>>",
-                                 lambda _e: self._on_layout_change(self.layout_char_cb))
-        ttk.Label(arow, text="展板版式：", style="Panel.TLabel").pack(side="right")
-        self._soft("组装后自动填入下方提示词（可手动微调），画幅自动按版式设置，点「开始生成」即可出图。",
-                   self.char_frame, panel=True).pack(anchor="w", padx=8, pady=(0, 2))
-
-        # 剧集模板表单（默认隐藏，与角色表单同一位置）
-        self.drama_frame = ttk.LabelFrame(right, text=" 📖 剧集模板（神魔修仙剧 · 十二套设定图 + 资产提取） ")
+        # 剧集资产面板（唯一模式）：人物/场景/道具三板块，
+        # 每板块独立描述 + 模板 + 智能识别；识别结果组装进③资产提示词栏。
+        # 填空表单已整体剔除（2026-12 用户要求）：字段由 AI 智能识别直接回填。
+        self.drama_frame = ttk.LabelFrame(right, text=" 📖 剧集资产（人物 / 场景 / 道具 · AI 智能识别 → 合并 → 生图） ")
         krow = ttk.Frame(self.drama_frame, style="Panel.TFrame")
         krow.pack(fill="x", padx=6, pady=(4, 2))
-        ttk.Label(krow, text="模板：", style="Panel.TLabel").pack(side="left")
-        self.drama_kind = ttk.Combobox(krow, width=30, state="readonly",
-                                       values=[db.TPL[k]["label"] for k in db.TPL_ORDER])
-        self.drama_kind.set(db.TPL[db.TPL_ORDER[0]]["label"])
-        self.drama_kind.pack(side="left", padx=(4, 12))
-        self.drama_kind.bind("<<ComboboxSelected>>", self._on_drama_kind_picked)
-        # 识别填表是否按判定结果切换模板：用户手动选过模板后自动锁定，
-        # 避免「已选场景多机位设定板 → 粘贴识别 → 跳到内景」。
-        self.auto_switch_kind = tk.BooleanVar(value=True)
-        self._kind_user_picked = False
         self.shibao = tk.BooleanVar(value=True)
         self.shibao_cb = ttk.Checkbutton(krow, text="中式神怪十要素保底",
                                          style="Panel.TCheckbutton",
@@ -1339,8 +1397,6 @@ class App:
         self.follow_style = tk.BooleanVar(value=True)
         ttk.Checkbutton(krow, text="跟随左区风格库", style="Panel.TCheckbutton",
                         variable=self.follow_style).pack(side="left", padx=(10, 0))
-        ttk.Checkbutton(krow, text="识别后自动切换模板", style="Panel.TCheckbutton",
-                        variable=self.auto_switch_kind).pack(side="left", padx=(10, 0))
         ttk.Label(krow, text="展板版式：", style="Panel.TLabel").pack(side="left", padx=(10, 0))
         self.layout_cb = ttk.Combobox(krow, width=26, state="readonly", values=_llabels)
         self.layout_cb.current(0)
@@ -1349,25 +1405,114 @@ class App:
                             lambda _e: self._on_layout_change(self.layout_cb))
         self.drama_layout_label = ttk.Label(krow, text="", style="Panel.Soft.TLabel")
         self.drama_layout_label.pack(side="left", padx=(4, 0))
-        ttk.Button(krow, text="粘贴识别填表", command=self.paste_extract_drama).pack(side="right")
-        self._soft("（按判定或锁定模板填表）", krow, panel=True).pack(side="right", padx=(4, 6))
-        self.dform_grid = ttk.Frame(self.drama_frame, style="Panel.TFrame")
-        self.dform_grid.pack(fill="x", padx=6, pady=(2, 2))
-        arow2 = ttk.Frame(self.drama_frame, style="Panel.TFrame")
-        arow2.pack(fill="x", padx=6, pady=(2, 4))
-        ttk.Button(arow2, text="② 组装模板提示词", style="Green.TButton",
-                   command=self.assemble_drama).pack(side="left")
-        ttk.Button(arow2, text="⚡ 资产提取",
-                   command=self.paste_extract_asset).pack(side="left", padx=(12, 0))
-        self._soft("← 复制一段简短资产描述（如：一把冰霜长剑，寒光凛凛），"
-                   "点此自动选资产模板并扩写填表",
-                   arow2, panel=True).pack(side="left", padx=(8, 0))
-        self.drama_stat = ttk.Label(arow2, text="", style="Panel.Soft.TLabel")
-        self.drama_stat.pack(side="right", padx=(0, 8))
-        self._soft("表单填空 → 组装 → 生成；图片自动按名称字段命名（同名自动加序号），只保存清晰版本。",
-                   self.drama_frame, panel=True).pack(anchor="w", padx=8, pady=(0, 2))
-        self.dfields = {}
-        self.rebuild_drama_form()
+        self._soft("描述粘进板块 → 点该板块「🤖 智能识别」→ 自动写入③栏 → 点「🔗 合并」→ 生图。",
+                   self.drama_frame, panel=True).pack(anchor="w", padx=8, pady=(2, 0))
+
+        # 三板块：人物 / 场景 / 道具。模板类别由板块决定（描述是道具就按道具
+        # 模板提取，不再受全局下拉影响——修复「输入道具却给人物提示词」）。
+        self.ASSET_GROUPS = [
+            ("人物", "👤", ["character", "beast", "herd", "mixed", "relation"]),
+            ("场景", "🏔", ["scenesheet", "interior", "exterior"]),
+            ("道具", "🏺", ["propsheet", "prop", "asset3view", "heroprop", "syslight"]),
+        ]
+        self.box_widgets = {}    # group -> {"tpl","btn","stat","src"}
+        self.box_fields = {}     # group -> {字段名: 值}（AI 识别回填，替代填空表单）
+        self.box_outputs = {}    # group -> 组装后的资产提示词（③栏分段来源）
+        self._last_kind = None   # 最近一次组装的模板 kind（取图片命名用）
+        for gname, gicon, kinds in self.ASSET_GROUPS:
+            gbox = ttk.Frame(self.drama_frame, style="Panel.TFrame")
+            gbox.pack(fill="x", padx=6, pady=(3, 0))
+            grow = ttk.Frame(gbox, style="Panel.TFrame")
+            grow.pack(fill="x")
+            ttk.Label(grow, text="%s %s" % (gicon, gname), style="Panel.TLabel").pack(side="left")
+            tpl_cb = ttk.Combobox(grow, width=28, state="readonly",
+                                  values=[db.TPL[k]["label"] for k in kinds])
+            tpl_cb.current(0)
+            tpl_cb.pack(side="left", padx=(10, 6))
+            btn = ttk.Button(grow, text="🤖 智能识别", style="Accent.TButton",
+                             command=lambda g=gname: self.ai_smart_extract(g))
+            btn.pack(side="left")
+            stat = ttk.Label(grow, text="", style="Panel.Soft.TLabel")
+            stat.pack(side="left", padx=(8, 0))
+            txt = tk.Text(gbox, height=3, font=(_UI_FONT, 9), wrap="word",
+                          background=self.BG_INPUT, foreground=self.INK,
+                          highlightthickness=1, highlightbackground=self.BORDER,
+                          relief="flat")
+            txt.pack(fill="x", padx=(26, 0), pady=(1, 0))
+            # 命名框：AI 识别后自动填入名称；可手改，改完回车立即重新组装。
+            # 名称既决定图片文件名，也会被画进图里当标题——防 AI 编造名字
+            # （如描述"林七七"被识别成"沈青霜"）的最后一道人工关卡。
+            nrow = ttk.Frame(gbox, style="Panel.TFrame")
+            nrow.pack(fill="x", padx=(26, 0), pady=(1, 0))
+            ttk.Label(nrow, text="命名：", style="Panel.TLabel").pack(side="left")
+            name_e = ttk.Entry(nrow, width=22)
+            name_e.pack(side="left")
+            self._soft("AI 识别后自动填入，可手改，改完按回车立即重新组装"
+                       "（决定图片文件名与图内标题）", nrow, panel=True).pack(
+                side="left", padx=(8, 0))
+            name_e.bind("<Return>", lambda _e, g=gname: self._reassemble_box(g))
+            name_e.bind("<FocusOut>", lambda _e, g=gname: self._reassemble_box(g))
+            self.box_widgets[gname] = {"tpl": tpl_cb, "btn": btn,
+                                       "stat": stat, "src": txt, "name": name_e}
+            tpl_cb.bind("<<ComboboxSelected>>",
+                        lambda _e, g=gname: self._on_box_tpl_change(g))
+        self._update_group_states()
+
+        # 🤖 会话行（单账号模式）：一个账号登录一次，浏览器常驻在线，
+        # 识别与生图共用同一个在线浏览器；账号池与后台模式已取消
+        airow = ttk.Frame(self.drama_frame, style="Panel.TFrame")
+        airow.pack(fill="x", padx=6, pady=(2, 3))
+        # 兼容保留（不再展示）：旧逻辑引用这两个控件
+        self.ai_account_cb = ttk.Combobox(airow, width=12, state="readonly",
+                                          values=["跟随账号池"])
+        self.ai_account_cb.current(0)
+        self.ai_shared = tk.BooleanVar(value=True)
+        # 后台模式已取消：headless 下豆包会吞回车（指令发不出），可见浏览器更稳
+        self.ai_headless = tk.BooleanVar(value=False)
+        ttk.Label(airow, text="会话", style="Panel.TLabel").pack(side="left", padx=(26, 6))
+        # 手动会话登录：打开工具后点一下，弹浏览器扫码，登录态长期复用
+        ttk.Button(airow, text="🔑 会话登录", width=11,
+                   command=self.session_login).pack(side="left")
+        self._soft("登录一次长期复用：识别与生图共用同一个在线浏览器，"
+                   "额度用完重新登录即可",
+                   airow, panel=True).pack(side="left", padx=(10, 0))
+
+        # 🧩 合成区：① 风格提示词 ＋ ③ 资产提示词（各板块识别结果自动分段写入）
+        segbox = ttk.LabelFrame(self.drama_frame,
+                                text=" 🧩 合成（① 风格 ＋ ③ 资产提示词 → 合并 → 生图） ",
+                                style="Panel.TFrame")
+        segbox.pack(fill="both", expand=True, padx=6, pady=(2, 4))
+        self.seg_use = {}
+
+        def _seg_row(label, key, default_on, tip, height):
+            row = ttk.Frame(segbox, style="Panel.TFrame")
+            row.pack(fill="x", padx=4, pady=(3, 0))
+            var = tk.BooleanVar(value=default_on)
+            ttk.Checkbutton(row, text=label, variable=var,
+                            style="Panel.TCheckbutton").pack(side="left")
+            self._soft(tip, row, panel=True).pack(side="left", padx=(8, 0))
+            txt = tk.Text(segbox, height=height, font=(_UI_FONT, 9), wrap="word",
+                          background=self.BG_INPUT, foreground=self.INK,
+                          highlightthickness=1, highlightbackground=self.BORDER,
+                          relief="flat")
+            txt.pack(fill="both", expand=True, padx=4, pady=(1, 0))
+            self.seg_use[key] = var
+            return txt
+
+        self.seg_style = _seg_row("① 风格提示词", "style", True,
+                                  "点左区风格后自动填入，可手改", 3)
+        self.seg_asset = _seg_row("③ 资产提示词", "asset", True,
+                                  "每次识别自动清空旧内容，只回填最新一轮识别结果，可手改", 6)
+        mrow = ttk.Frame(segbox, style="Panel.TFrame")
+        mrow.pack(fill="x", padx=4, pady=(3, 0))
+        ttk.Button(mrow, text="🔗 合并 → 提示词", style="Accent.TButton",
+                   command=self.seg_merge).pack(side="left")
+        ttk.Button(mrow, text="清空全部", style="Soft.TButton",
+                   command=self.seg_clear).pack(side="right")
+        self._soft("识别 = 全新一轮：点击板块「🤖 智能识别」时自动清空③栏旧内容，"
+                   "新结果回填后点「🔗 合并 → 提示词」→「开始生成」。"
+                   "图片按识别出的资产名自动命名（同名自动加序号）。",
+                   segbox, panel=True).pack(anchor="w", padx=6, pady=(0, 3))
 
         # 提示词
         top = ttk.Frame(right)
@@ -1375,21 +1520,20 @@ class App:
         trow = ttk.Frame(top)
         trow.pack(fill="x")
         ttk.Label(trow, text="✨ 提示词：").pack(side="left")
-        ttk.Button(trow, text="🗑 一键清空", command=self.clear_prompt).pack(
-            side="left", padx=(8, 0))
+        ttk.Button(trow, text="🗑 一键清空", style="Soft.TButton",
+                   command=self.clear_prompt).pack(side="left", padx=(8, 0))
         self.style_state = ttk.Label(trow, text="（未选风格，直接使用下方提示词）",
                                      foreground=self.INK_SOFT)
         self.style_state.pack(side="left", padx=(8, 0))
+        # 「套用风格库前缀」勾选随普通生图取消；风格注入统一走①栏风格定义
         self.use_style = tk.BooleanVar(value=True)
-        ttk.Checkbutton(trow, text="套用风格库前缀", variable=self.use_style,
-                        command=self.update_style_state).pack(side="right")
         self.prompt = tk.Text(top, height=5, wrap="word", font=(_UI_FONT, 10),
                               background=self.BG_INPUT, foreground=self.INK,
                               insertbackground=self.WOOD_DK, relief="flat",
                               highlightthickness=1, highlightbackground=self.BORDER,
                               highlightcolor=self.GREEN, padx=6, pady=4)
         self.prompt.pack(fill="x")
-        self.prompt.insert("1.0", "一只橘猫坐在窗台上看雪，写实摄影风格")
+        self.prompt.insert("1.0", "（板块「🤖 智能识别」→「🔗 合并」后，此处为最终生图提示词，可手动微调）")
 
         # 生成设置（参数 + 账号池合并面板）
         settings = ttk.LabelFrame(right, text=" ⚙️ 生成设置 ")
@@ -1411,18 +1555,9 @@ class App:
         ttk.Checkbutton(row, text="透明背景", style="Panel.TCheckbutton",
                         variable=self.transparent).pack(side="left")
 
-        # 账号池行
-        accrow = ttk.Frame(settings, style="Panel.TFrame")
-        accrow.pack(fill="x", padx=8, pady=(2, 2))
-        ttk.Label(accrow, text="账号池", style="Panel.TLabel").pack(side="left")
-        self.account_cb = ttk.Combobox(accrow, width=14, state="readonly")
-        self.account_cb.pack(side="left", padx=(4, 8))
-        ttk.Button(accrow, text="添加账号", width=8, command=self.add_account).pack(side="left")
-        ttk.Button(accrow, text="删除", width=5, command=self.del_account).pack(side="left", padx=(6, 0))
-        ttk.Button(accrow, text="检查登录", width=8, command=self.check_account).pack(side="left", padx=(6, 0))
-        self.auto_switch = tk.BooleanVar(value=True)
-        ttk.Checkbutton(accrow, text="额度用尽自动切换下一个账号", style="Panel.TCheckbutton",
-                        variable=self.auto_switch).pack(side="left", padx=(14, 0))
+        # 账号池已取消（单账号模式）：控件对象保留仅供旧逻辑引用，不再展示
+        self.account_cb = ttk.Combobox(settings, width=14, state="readonly")
+        self.auto_switch = tk.BooleanVar(value=False)   # 额度自动切换已取消
         self.refresh_accounts()
 
         # 图片保存位置行（可粘贴路径回车生效，或浏览选择；持久化到 config.json）
@@ -1443,73 +1578,70 @@ class App:
         self.go = ttk.Button(btns, text="🍄 开始生成", style="Accent.TButton",
                              command=self.start)
         self.go.pack(side="left")
-        self.silent = tk.BooleanVar(value=True)
-        ttk.Checkbutton(btns, text="后台静默执行（不弹浏览器窗口）",
-                        variable=self.silent).pack(side="left", padx=(12, 0))
+        # 后台静默已取消：生图直接复用在线浏览器（可见窗口）
+        self.silent = tk.BooleanVar(value=False)
         ttk.Button(btns, text="打开保存位置", command=self.open_folder).pack(side="right")
         ttk.Button(btns, text="打开选中图片", command=self.open_selected).pack(side="right", padx=(0, 8))
         self.status = ttk.Label(btns, text="就绪", foreground=self.GREEN_DK)
         self.status.pack(side="left", padx=(14, 0))
 
-        # 工作日志
-        logbox = ttk.LabelFrame(right, text=" 🌱 工作日志 ")
-        logbox.pack(fill="both", expand=True, padx=12, pady=(2, 2))
-        self.log = scrolledtext.ScrolledText(logbox, height=4, state="disabled",
-                                             font=("Consolas", 9), wrap="word",
-                                             background=self.BG_PAPER,
-                                             foreground="#6b5a44",
-                                             relief="flat",
-                                             highlightthickness=0)
-        self.log.pack(fill="both", expand=True, padx=2, pady=2)
-
-        # 结果列表
-        lst = ttk.LabelFrame(right, text=" 🖼️ 采到的图（双击打开） ")
-        lst.pack(fill="x", padx=12, pady=(2, 4))
-        self.listbox = tk.Listbox(lst, height=2, font=(_UI_FONT, 9),
-                                  relief="flat", background=self.BG_INPUT,
-                                  foreground=self.INK,
-                                  selectbackground=self.GREEN_LT,
-                                  selectforeground=self.GREEN_DK,
-                                  highlightthickness=1,
-                                  highlightbackground=self.BORDER,
-                                  highlightcolor=self.GREEN, activestyle="none")
-        self.listbox.pack(fill="x", padx=2, pady=2)
-        self.listbox.bind("<Double-Button-1>", lambda _e: self.open_selected())
-
-        # 进度条（采蘑菇小女孩，窗口最底部）
+        # 采蘑菇小姑娘进度条：右栏常驻（原工作日志位置），
+        # 点击「开始生成」即开始行走
         self.progress = MushroomProgress(right, height=92)
-        self.progress.pack(fill="x", padx=12, pady=(0, 10))
+        self.progress.pack(fill="x", padx=12, pady=(2, 2))
         self.phase_info = None          # ((i, total, phase), 开始时间)
+
+        # 右区空白处背景：远山小路加蘑菇，铺满进度条下方剩余空间
+        self._art_img = None
+        try:
+            img = tk.PhotoImage(file=str(RES / "bg_banner.png"))
+            factor = max(1, img.width() // 1000, img.height() // 300)
+            if factor > 1:
+                img = img.subsample(factor, factor)
+            self._art_img = img
+            art = tk.Label(right, image=img, bg=self.BG_PAPER)
+            art.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        except Exception:
+            art = tk.Frame(right, bg=self.BG_PAPER)
+            art.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        # 剧集资产是唯一模式：面板默认展开（插在提示词区之前）
+        self.drama_frame.pack(fill="x", padx=12, pady=(6, 0),
+                              before=self.prompt.master)
+        self.log_write("[模式] 剧集资产（人物/场景/道具三板块）\n")
+        # 初始填充风格小类选项 + 风格列表（依赖 search/style_list/style_state）
+        self._on_big_change()
 
     # ---------------- 模式切换 ----------------
     def switch_mode(self):
-        mode = self.mode.get()
-        if mode != "normal":
-            self.batch.set(False)   # 批量仅普通生图模式支持，切换时复位
-        if mode == "drama":
-            self.prow.pack_forget()
-            self.batch_cb.pack_forget()
-            self.char_frame.pack_forget()
-            self.drama_frame.pack(fill="x", padx=12, pady=(6, 0), before=self.prompt.master)
-        elif mode == "char":
-            self.prow.pack_forget()
-            self.batch_cb.pack_forget()
-            self.drama_frame.pack_forget()
-            self.char_frame.pack(fill="x", padx=12, pady=(6, 0), before=self.prompt.master)
-        else:
-            self.drama_frame.pack_forget()
-            self.char_frame.pack_forget()
-            self.prow.pack(fill="x", padx=12, pady=(6, 0), before=self.prompt.master)
-            self.batch_cb.pack(side="left", padx=(16, 0))
-        names = {"normal": "普通生图", "drama": "剧集模板（神魔修仙剧七套设定图）",
-                 "char": "角色资产（设定图四视图）"}
-        self.log_write("[模式] %s\n" % names[mode])
+        """模式已精简为唯一「剧集资产」；保留方法兼容旧调用/自检。"""
+        self.mode.set("drama")
+        self.log_write("[模式] 剧集资产（人物/场景/道具三板块）\n")
 
     # ---------------- 风格库 ----------------
+    def _on_big_change(self, _e=None):
+        """大类切换 → 联动小类下拉可选项。"""
+        big = self.big_var.get()
+        groups = {style_category(s["name"])[1] for s in self.styles
+                  if style_category(s["name"])[0] == big}
+        vals = [g for g in _SMALL_ORDER if g == "全部" or g in groups]
+        for g in sorted(groups):
+            if g not in vals:
+                vals.append(g)
+        self.small_cb.configure(values=vals)
+        if self.small_var.get() not in vals:
+            self.small_var.set("全部")
+        self.refresh_styles()
+
     def refresh_styles(self):
-        tag = self.tag_var.get()
+        big, small = self.big_var.get(), self.small_var.get()
         kw = self.search.get().strip()
-        rows = [s for s in self.styles if tag == "全部" or s["tag"] == tag]
+        rows = []
+        for s in self.styles:
+            b, sm = style_category(s["name"])
+            if b != big or (small != "全部" and sm != small):
+                continue
+            rows.append(s)
         if kw:
             rows = [s for s in rows if kw.lower() in s["name"].lower()]
         self.style_list.delete(0, "end")
@@ -1531,20 +1663,28 @@ class App:
         self._auto_reassemble()
 
     def _auto_reassemble(self):
-        """选择/清除风格后，剧集模板与角色资产模式若勾选了「跟随左区风格库」，
-        立即用当前表单自动重新组装，提示词随之完整切换为所选风格（所见即所得，
-        无需再手动点组装；普通模式不受影响）。"""
-        mode = self.mode.get()
+        """选择/清除风格后的联动。
+
+        剧集模板（三栏合成）模式：只把风格定义刷新进①风格栏，**不自动
+        组装**——表单值不再被自动塞进③栏/最终提示词，组装只由
+        「② 组装模板提示词」或「🔗 合并 → 提示词」按钮触发。"""
         try:
-            if mode == "drama" and self.follow_style.get():
-                self.assemble_drama()
-            elif mode == "char" and self.follow_char.get():
-                self.assemble_character()
+            if self.follow_style.get():
+                self.seg_set_style()
+                name = (self.current_style or {}).get("name") or ""
+                if name:
+                    self.status.configure(
+                        text="已选风格「%s」→ 已写入①栏；要点「🔗 合并 → 提示词」"
+                             "或「② 组装模板提示词」才会生效到出图" % name,
+                        foreground="#0a7d32")
         except Exception as exc:
-            self.log_write("[提示] 自动重新组装失败：%s\n" % exc)
+            self.log_write("[提示] 风格联动失败：%s\n" % exc)
 
     def _on_layout_change(self, source=None):
-        """切换展板版式：同步索引与两个面板的下拉，并立即自动重新组装。"""
+        """切换展板版式：同步索引与两个面板的下拉。
+
+        剧集模式（三栏合成）不自动组装——版式在点「② 组装模板提示词」时
+        生效（画幅随组装更新）；角色资产模式保留自动重组。"""
         if source is not None:
             self.layout_cb_index.set(source.current())
         idx = self.layout_cb_index.get()
@@ -1552,10 +1692,16 @@ class App:
             self.layout_cb.current(idx)
         except tk.TclError:
             pass
-        try:
-            self.layout_char_cb.current(idx)
-        except tk.TclError:
-            pass
+        if getattr(self, "layout_char_cb", None) is not None:
+            try:
+                self.layout_char_cb.current(idx)
+            except tk.TclError:
+                pass
+        if self.mode.get() == "drama":
+            self.status.configure(
+                text="展板版式已切换为「%s」，点「② 组装模板提示词」后生效"
+                     "（画幅随组装更新）" % self._layout_cb_text(),
+                foreground="#0a7d32")
         self._auto_reassemble()
 
     def _show_preview(self, style):
@@ -1590,7 +1736,7 @@ class App:
         if self.current_style and self.use_style.get():
             mode = self.mode.get() if hasattr(self, "mode") else "normal"
             if mode in ("drama", "char"):
-                tip = "组装时自动注入提示词最前方（选择风格即自动重新组装）"
+                tip = "组装时自动注入提示词最前方（板块组装时生效）"
             else:
                 tip = "生图时自动加为前缀"
             self.style_state.configure(
@@ -1615,101 +1761,124 @@ class App:
                 return "风格定义【%s】：\n%s\n\n%s" % (name, prefix, s)
         return s
 
-    # ---------------- 提示词预设 ----------------
+    # ---------------- 提示词预设（UI 已随普通生图取消，方法保留空实现） ----------------
     def refresh_presets(self, select=None):
-        names = [p["name"] for p in load_prompts()]
-        self.preset["values"] = names
-        if select and select in names:
-            self.preset.set(select)
-        elif self.preset.get() not in names:
-            self.preset.set("")
+        pass
 
     def load_preset(self):
-        name = self.preset.get()
-        if not name:
-            messagebox.showinfo("提示", "请先在下拉框选择一个预设")
-            return
-        for p in load_prompts():
-            if p["name"] == name:
-                self.prompt.delete("1.0", "end")
-                self.prompt.insert("1.0", p["text"])
-                return
+        messagebox.showinfo("提示", "预设功能已随普通生图模式取消。")
 
     def save_preset(self):
-        text = self.prompt.get("1.0", "end").strip()
-        if not text:
-            messagebox.showwarning("提示", "提示词为空，无法保存")
-            return
-        name = simpledialog.askstring("存为预设", "预设名称：", parent=self.root)
-        if not name or not name.strip():
-            return
-        name = name.strip()
-        items = load_prompts()
-        for p in items:
-            if p["name"] == name:
-                p["text"] = text
-                break
-        else:
-            items.append({"name": name, "text": text})
-        save_prompts(items)
-        self.refresh_presets(select=name)
+        messagebox.showinfo("提示", "预设功能已随普通生图模式取消。")
 
     def del_preset(self):
-        name = self.preset.get()
-        if not name:
-            messagebox.showinfo("提示", "请先在下拉框选择要删除的预设")
-            return
-        if not messagebox.askyesno("删除预设", "确定删除预设「%s」？" % name):
-            return
-        save_prompts([p for p in load_prompts() if p["name"] != name])
-        self.refresh_presets()
+        messagebox.showinfo("提示", "预设功能已随普通生图模式取消。")
 
     # ---------------- 剧集模板 ----------------
-    def _drama_kind_key(self):
-        lbl = self.drama_kind.get()
-        for k in db.TPL_ORDER:
+    # ---------------- 三板块：模板选择 / 字段 / 组装 ----------------
+    def _box_kind(self, group):
+        """板块当前模板 kind（按板块内下拉）。"""
+        lbl = self.box_widgets[group]["tpl"].get()
+        kinds = dict((g, ks) for g, _i, ks in self.ASSET_GROUPS)[group]
+        for k in kinds:
             if db.TPL[k]["label"] == lbl:
                 return k
-        return "character"
+        return kinds[0]
 
-    def _on_drama_kind_picked(self, _event=None):
-        """用户手动选模板：重建表单并自动锁定，识别填表不再跳到别的模板。"""
-        self.rebuild_drama_form()
-        self._kind_user_picked = True
-        self.auto_switch_kind.set(False)
-        self.log_write("[模板] 已手动选择「%s」，识别填表将锁定此模板"
-                       "（如需自动判定切换，请勾选「识别后自动切换模板」）\n" %
-                       self.drama_kind.get())
+    def _group_of_kind(self, kind):
+        """kind 属于哪个板块。"""
+        for g, _i, ks in self.ASSET_GROUPS:
+            if kind in ks:
+                return g
+        return "道具"
 
-    def rebuild_drama_form(self):
-        """按所选模板类型重建表单字段。"""
-        tpl = db.TPL[self._drama_kind_key()]
-        for w in self.dform_grid.winfo_children():
-            w.destroy()
-        self.dfields = {}
-        for i, (fkey, label, default) in enumerate(tpl["fields"]):
-            r_, c_ = divmod(i, 2)
-            ttk.Label(self.dform_grid, text=label, style="Panel.TLabel").grid(
-                row=r_, column=c_ * 2, sticky="e", padx=(0, 4), pady=2)
-            e = ttk.Entry(self.dform_grid, width=(46 if len(default) > 24 else 22))
-            e.insert(0, default)
-            e.grid(row=r_, column=c_ * 2 + 1, sticky="w", pady=2)
-            self.dfields[fkey] = e
-        self.realism_cb.configure(state=("normal" if tpl.get("realism") else "disabled"))
-        # 资产提取三套模板使用专属质感段，「十要素保底」勾选无效 → 禁用
-        self.shibao_cb.configure(state=("disabled" if tpl.get("asset") else "normal"))
-        # 展板版式仅人物模板可用：其他类型回退标准展板并禁用下拉
-        is_char = self._drama_kind_key() == "character"
+    def _on_box_tpl_change(self, group):
+        """板块内切换模板：联动展板版式等可用性。"""
+        self._update_group_states()
+        self.log_write("[板块] 「%s」模板已切换为「%s」\n" % (
+            group, self.box_widgets[group]["tpl"].get()))
+
+    def _update_group_states(self):
+        """按人物板块当前模板更新展板版式可用性（版式仅人物模板可用）。"""
+        is_char = self._box_kind("人物") == "character"
         if not is_char:
             self.layout_cb_index.set(0)
             self.layout_cb.current(0)
-            self.layout_char_cb.current(0)
         self.layout_cb.configure(state=("readonly" if is_char else "disabled"))
         self.drama_layout_label.configure(
             text="" if is_char else "（展板版式仅「人物设定」模板可选）")
-        for c_ in (1, 3):
-            self.dform_grid.columnconfigure(c_, weight=1)
-        self.drama_stat.configure(text="")
+
+    def _collect_field_specs(self, kind):
+        """板块模板的字段 spec：[(key,label,default),...]。
+
+        「题材体系」不在 AI 提取范围（组装器内部自动取值，跟随风格 →
+        默认东方神话）。
+        """
+        tpl = db.TPL[kind]
+        return [(k, lab, d) for k, lab, d in tpl["fields"] if k != "题材体系"]
+
+    def assemble_box(self, kind, fields, group=None):
+        """用板块字段组装资产提示词。
+
+        「命名」框有内容时覆盖名称字段（用户手改优先于 AI 识别值）。
+        结果只写入③栏对应【板块】分段与各板块状态（**不**直接改最终
+        提示词框）——最终提示词只由「🔗 合并 → 提示词」按钮生成，
+        彻底杜绝「识别结果自动窜进提示词」。
+        返回 db.assemble 结果 dict。
+        """
+        if group is None:
+            group = self._group_of_kind(kind)
+        fields = dict(fields or {})
+        wname = self.box_widgets.get(group, {}).get("name")
+        override = (wname.get().strip() if wname is not None else "")
+        if override:
+            fields[db.TPL[kind]["name_key"]] = override
+        if group in self.box_widgets:
+            self.box_fields[group] = fields   # 缓存与命名覆盖保持一致
+        follow = self._follow_name(bool(self.follow_style.get()))
+        lkey = self._layout_key_for(kind)
+        res = db.assemble(kind, dict(fields or {}), shibao=bool(self.shibao.get()),
+                          realism=bool(self.realism.get()), follow_style=follow,
+                          layout_key=lkey)
+        self.box_outputs[group] = res["positive"]
+        self._last_kind = kind
+        self._render_seg_asset()
+        self.seg_set_style()
+        self.ratio.set(res.get("ratio") or "16:9")
+        self.box_widgets[group]["stat"].configure(
+            text="✓ 已组装 %d 字｜命名 %s" % (len(res["positive"]),
+                                              res["name"] or "未命名"))
+        self.log_write("[剧集资产] 「%s」板块（%s）已组装：命名 %s，画幅 %s%s\n" % (
+            group, db.TPL[kind]["label"], res["name"] or "未命名",
+            res.get("ratio") or "16:9",
+            "，风格跟随「%s」" % follow if follow else ""))
+        return res
+
+    def _reassemble_box(self, group):
+        """「命名」框回车/失焦后：用板块缓存字段 + 新命名重新组装该板块。"""
+        if group not in self.box_fields:
+            return
+        wname = self.box_widgets.get(group, {}).get("name")
+        if wname is None:
+            return
+        kind = self._box_kind(group)
+        self.assemble_box(kind, self.box_fields[group], group=group)
+        self.log_write("[命名] 「%s」板块已按命名「%s」重新组装，"
+                       "请点「🔗 合并 → 提示词」更新最终提示词\n" % (
+                           group, wname.get().strip() or "未命名"))
+
+    def _render_seg_asset(self):
+        """把各板块组装结果按【板块】分段渲染进③栏（空板块跳过）。"""
+        if not hasattr(self, "seg_asset"):
+            return
+        parts = []
+        for gname, _icon, _ks in self.ASSET_GROUPS:
+            t = (self.box_outputs.get(gname) or "").strip()
+            if t:
+                parts.append("【%s】\n%s" % (gname, t))
+        self.seg_asset.delete("1.0", "end")
+        if parts:
+            self.seg_asset.insert("1.0", "\n\n".join(parts))
 
     def _style_block(self) -> str:
         """当前启用风格的完整定义块；组装时注入提示词最前方，切换风格
@@ -1733,26 +1902,6 @@ class App:
                        "（或未启用前缀/风格无内容），本次按模板内置风格组装\n")
         return None
 
-    def assemble_drama(self):
-        key = self._drama_kind_key()
-        form = {k: w.get().strip() for k, w in self.dfields.items()}
-        follow = self._follow_name(bool(self.follow_style.get()))
-        lkey = self._layout_key_for(key)
-        res = db.assemble(key, form, shibao=bool(self.shibao.get()),
-                          realism=bool(self.realism.get()), follow_style=follow,
-                          layout_key=lkey)
-        text = self._style_block() + res["positive"] if follow else res["positive"]
-        self.prompt.delete("1.0", "end")
-        self.prompt.insert("1.0", text)
-        self.ratio.set(res.get("ratio") or "16:9")
-        self.drama_stat.configure(text="%d 字（预算 4000）｜图片命名：%s" % (
-            len(text), res["name"] or "未填名称，将用时间戳"))
-        ltxt = ("，展板版式「%s」" % self.layout_cb_text()) if lkey not in ("standard", None) else ""
-        self.log_write("[剧集模板] %s 已组装：%s（画幅 %s，命名 %s%s%s）\n" % (
-            db.TPL[key]["label"], res["name"] or "未命名", res.get("ratio") or "16:9",
-            res["name"] or "时间戳",
-            "，风格跟随「%s」" % follow if follow else "", ltxt))
-
     def _layout_cb_text(self):
         """展板版式下拉当前显示文本（取「：」前的版式名）。"""
         v = (self.layout_cb.get() or "").strip()
@@ -1766,224 +1915,511 @@ class App:
         idx = self.layout_cb_index.get()
         return vals[idx] if 0 <= idx < len(vals) else "standard"
 
-    def paste_extract_drama(self):
-        """读取剪贴板中的元素描述，自动判定模板类别并填写剧集模板表单。"""
-        try:
-            text = (self.root.clipboard_get() or "").strip()
-        except tk.TclError:
-            text = ""
-        if not text:
-            messagebox.showinfo(
-                "智能识别",
-                "剪贴板没有文本。\n\n请先复制一段元素描述（人物/场景/道具/神兽/"
-                "群像均可），例如：\n火尖枪，赤黑细长枪身覆盖盘龙纹，三棱枪锋锐利"
-                "修长，鎏金箍衔接暗红枪缨\n\n然后点「粘贴识别填表」。")
+    # ---------------- 🤖 智能体精准识别（复用豆包登录态） ----------------
+    def ai_smart_extract(self, group):
+        """🤖 板块智能识别入口：让豆包智能体按该板块模板提取字段。
+
+        流程：读**本板块**描述框 → 构造提取指令（附本板块模板的成品
+        提示词作参考文风）→ 投递到 AI 常驻线程（复用登录态，免费）→
+        回主线程把字段写进板块缓存并组装进③栏。
+        各板块按钮互不干涉：只禁用本板块按钮，其他板块可继续点击排队；
+        只发送本板块描述框内容（不再回落剪贴板，杜绝发错内容）。
+        """
+        box = self.box_widgets.get(group)
+        if box is None:
             return
-        locked = not bool(self.auto_switch_kind.get())
-        cur_key = self._drama_kind_key()
-        res = de.extract(text, kind_override=(cur_key if locked else None))
-        if not res["matched"]:
+        if group in self._ai_busy_groups:
+            self.log_write("[智能识别] 「%s」板块已在识别中，请稍候…\n" % group)
+            return
+        shared = bool(getattr(self, "ai_shared", None) and self.ai_shared.get())
+        if shared and getattr(self, "running", False):
             messagebox.showwarning(
                 "智能识别",
-                "没有从描述中识别出可填写的字段。\n\n描述示例：\n"
-                "火尖枪，赤黑细长枪身覆盖盘龙纹，三棱枪锋锐利修长，"
-                "鎏金箍衔接暗红枪缨")
+                "正在生图：共用账号模式下，识别与生图用的是同一个账号登录态，"
+                "不能同时进行。\n\n请等生成完成后再点「🤖 智能识别」"
+                "（或取消勾选「与生图共用账号」改用独立对话账号）。",
+                parent=self.root)
             return
-        # 锁定模式：保持当前模板；自动模式：切到识别出的模板
-        if not locked:
-            self.drama_kind.set(db.TPL[res["kind"]]["label"])
-        self.rebuild_drama_form()
-        # 识别填表 = 全新表单：先清空模板默认值，再填识别结果（未识别字段留空，
-        # 避免上一个角色的默认描述残留混入）
-        for w in self.dfields.values():
-            w.delete(0, "end")
-        # 只填识别到的字段
-        for k, v in res["matched"]:
-            w = self.dfields.get(k)
-            if w:
-                w.delete(0, "end")
-                w.insert(0, v)
-        if res["kind"] == "character" and not any(
-                k == "身份标签" and ("男" in v or "女" in v)
-                for k, v in res["matched"]):
-            self.log_write("[识别] ⚠ 未识别到性别：建议在「身份标签」中注明"
-                           "（如：太虚宗主亲传弟子·女），避免出图性别不明\n")
-        self.assemble_drama()
-        detected_label = db.TPL[res["detected_kind"]]["label"]
-        head = "[识别] 判定模板：%s（描述 %d 字）" % (detected_label, res["text_len"])
-        if locked:
-            if res["detected_kind"] != cur_key:
-                head += "，但已锁定「%s」→ 按当前模板填表（勾选「识别后自动切换模板」可跳转）" % res["kind_label"]
-            else:
-                head += "（已锁定当前模板）"
-        else:
-            head += "，已切换"
-        lines = [head + "，填入 %d 个字段：" % len(res["matched"])]
-        for k, v in res["matched"]:
-            v_show = v if len(v) <= 50 else v[:50] + "…"
-            lines.append("        %s：%s" % (k, v_show))
-        self.log_write("\n".join(lines) + "\n")
-        self.status.configure(
-            text="识别完成：判定「%s」%s，填入 %d 个字段，可微调后重新组装" % (
-                detected_label, "（已锁定当前模板）" if locked else "（已切换）",
-                len(res["matched"])),
-            foreground="#0a7d32")
-
-    def paste_extract_asset(self):
-        """⚡ 资产提取：读取剪贴板简短资产描述，自动选资产模板并扩写填表。
-
-        与「粘贴识别填表」的区别：后者按已选/判定的剧集模板填表；本按钮
-        专为道具资产设计——判定资产类别（剑/刀/枪/扇/铃/袋/环轮…）→
-        自动选资产模板（设定板/三视图展示板/单体渲染/系统光幕设定板）→
-        描述中提取不到的栏目按类别知识库补齐（结构分解部件、细节特写、
-        意境诗句、默认材质、光幕文字），组装即可出图。
-        模板判定规则：下拉框已选定资产提取模板时**沿用所选**（描述里的
-        版式词不再改判）；未选资产模板时按描述词自动判定——含「光幕/
-        系统面板/全息界面」→ 系统光幕设定板，含「三视图/展示板/色卡」→
-        三视图展示板，含「单体/渲染/黑底」→ 单体渲染，否则默认道具设定板。"""
-        try:
-            text = (self.root.clipboard_get() or "").strip()
-        except tk.TclError:
-            text = ""
+        text = box["src"].get("1.0", "end").strip()
         if not text:
             messagebox.showinfo(
-                "资产提取",
-                "剪贴板没有文本。\n\n请先复制一段简短资产描述，例如：\n"
-                "一把冰霜长剑，剑身泛着幽蓝寒光，镶嵌冰晶宝石\n\n"
-                "然后点「⚡ 资产提取」。\n\n"
-                "下拉框已选定资产提取模板时，按所选模板提取；\n"
-                "未选资产模板时按描述自动判定——描述中带上「光幕」「三视图"
-                "展示板」「单体渲染」等词可指定版式，不带则默认道具设定板。")
+                "智能识别",
+                "「%s」板块描述框是空的。\n\n请先把描述粘贴进该板块描述框"
+                "（只识别本板块框里的内容），例如：\n黑漆漆盘面法器，盘面刻有"
+                "古篆纹路，盘面原有微光\n\n然后点该板块的「🤖 智能识别」。" % group,
+                parent=self.root)
             return
-        # 已手动选定资产提取模板：沿用所选，描述版式词不再改判
-        cur_key = self._drama_kind_key()
-        locked = cur_key in ("propsheet", "asset3view", "heroprop", "syslight")
-        res = ae.extract_asset(text, template_override=cur_key if locked
-                               else None)
-        # 资产提取是明确意图：无论是否锁定模板，都切换到判定的资产模板
-        if self.mode.get() != "drama":
-            self.mode.set("drama")
-            self.switch_mode()
-        self.drama_kind.set(db.TPL[res["template"]]["label"])
-        self.rebuild_drama_form()
-        # 全新表单：清空默认值后只填提取结果
-        for w in self.dfields.values():
-            w.delete(0, "end")
-        for k, v in res["matched"]:
-            w = self.dfields.get(k)
-            if w:
-                w.delete(0, "end")
-                w.insert(0, v)
-        self.assemble_drama()
-        lines = ["[资产提取] 模板：%s%s｜资产类别：%s（描述 %d 字）" % (
-            res["tpl_label"], "（沿用所选）" if res.get("override") else "",
-            res["asset_kind"], res["text_len"])]
-        if res.get("auto_named"):
-            lines.append("        ⚠ 描述里没有资产名，已自动命名为「%s」，"
-                         "可修改后重新组装" % res["fields"].get("资产名", ""))
-        lines.append("        已填入 %d 个字段并组装（画幅 %s）：" % (
-            len(res["matched"]), self.ratio.get()))
-        for k, v in res["matched"]:
-            v_show = v if len(v) <= 50 else v[:50] + "…"
-            lines.append("        %s：%s" % (k, v_show))
-        self.log_write("\n".join(lines) + "\n")
+        # AI 对话账号：跟随账号池 或 用户在「对话账号」下拉指定的账号
+        ai_sel = self.ai_account_cb.get() if hasattr(self, "ai_account_cb") else ""
+        pool_name = self.account_cb.get() or "默认"
+        chosen = pool_name if ai_sel in ("", "跟随账号池") else ai_sel
+        account = "" if chosen == "默认" else chosen
+        kind = self._box_kind(group)
+        specs = self._collect_field_specs(kind)
+        tpl_label = db.TPL[kind]["label"]
+        # 套入资产提取提示词：把该板块模板按默认值组装出的成品发给豆包作
+        # 参考，AI 填的值能直接对齐模板文风
+        example = ""
+        try:
+            base = {k: d for k, _l, d in db.TPL[kind]["fields"]}
+            ex_res = db.assemble(kind, base,
+                                 shibao=bool(self.shibao.get()),
+                                 realism=bool(self.realism.get()),
+                                 follow_style=None,
+                                 layout_key=self._layout_key_for(kind))
+            example = ex_res.get("positive") or ""
+        except Exception:
+            example = ""
+        prompt = ax.build_prompt(text, specs, tpl_label, example=example)
+        queued = bool(self._ai_busy_groups)   # 其他板块正在识别 → 本板块排队
+        self._ai_busy_groups.add(group)
+        try:
+            box["btn"].configure(state="disabled")   # 只禁用本板块按钮
+        except Exception:
+            pass
+        if queued:
+            box["stat"].configure(text="排队中…（前一板块识别完成后自动开始）")
+            self.status.configure(
+                text="🤖 「%s」已排队（%s·%s）…" % (group, group, tpl_label),
+                foreground="#6b3fa0")
+        else:
+            box["stat"].configure(text="识别中…（约 10~40 秒）")
+            self.status.configure(
+                text="🤖 豆包智能识别中（%s·%s）…复用登录态，约 10~40 秒" % (
+                    group, tpl_label), foreground="#6b3fa0")
+        self.log_write("\n[智能识别] 「%s」板块 → 模板「%s」（账号 %s，%d 字描述，"
+                       "%d 个字段）%s，等待豆包回复…\n" % (
+                           group, tpl_label, account or "默认", len(text),
+                           len(specs), "，已排队" if queued else ""))
+        # 识别 = 全新一轮：点击时清空上一轮产物（③栏/板块缓存/命名框），
+        # 等新识别结果回填——旧资产不再和新资产串在同一张图里
+        self._reset_asset_output(group)
+        min_fields = max(1, min(3, len(specs) // 3))
+        threading.Thread(target=self._ai_extract_worker,
+                         args=(prompt, specs, min_fields, account, group, text,
+                               bool(self.ai_headless.get()), shared),
+                         daemon=True).start()
+
+    def _ai_profile(self, account, shared=False):
+        """AI 识别用的浏览器 profile。
+
+        shared=True（推荐）：直接用账号池账号的 profile——与画布/生图同一
+        份登录态，不存在复制 Cookie，登录状态天然一致。
+        shared=False：独立 profile（base+"-ai"），与生图互不干扰，可并行。
+        """
+        base = wg.account_dir(account)
+        return base if shared else base.parent / (base.name + "-ai")
+
+    def _ai_extract_worker(self, prompt, specs, min_fields, account, group,
+                           src, headless, shared):
+        """把识别任务提交给 AI 常驻线程（playwright 对象绑定创建线程，
+        不能在其他线程调用，故不再走子进程、直接投递到 _ai_loop）。
+        src：描述原文，用于完成后校验 AI 返回的名称是否逐字来自原文。
+        headless：后台无窗口模式（仅在扫码登录时临时切可见窗口）。
+        shared：与生图共用账号 profile。"""
+        self._ai_q.put((prompt, list(specs), min_fields, account, group,
+                        src, headless, shared))
+
+    def _ai_loop(self):
+        """AI 常驻线程：浏览器每账号只开一次、登录一次，之后所有识别复用
+        同一活动页面。默认后台无窗口模式（headless）运行，不弹浏览器；
+        仅在未登录需要扫码时临时切可见窗口，扫码成功后自动转回后台。
+        各板块任务按提交顺序串行执行；异常（浏览器崩溃/超时等）自动重试
+        一次（重开浏览器），仍失败才上报并附带异常详情。"""
+        pw = ctx = None
+        cur_account = None
+        cur_headless = None
+        cur_shared = None
+        cur_reused = False   # 当前浏览器是否为 CDP 接入的在线浏览器
+
+        def _drop_browser():
+            nonlocal pw, ctx, cur_account, cur_headless, cur_shared, cur_reused
+            try:
+                if pw is not None:
+                    # 接入的在线浏览器归原持有者（登录进程）管理，
+                    # 只断开自己的 CDP 连接，绝不能把窗口关掉
+                    if not cur_reused:
+                        ctx.close()
+                    pw.stop()
+            except Exception:
+                pass
+            ctx = pw = None
+            cur_account = None
+            cur_headless = None
+            cur_shared = None
+            cur_reused = False
+
+        def _launch(headless, acc, shd):
+            nonlocal pw, ctx, cur_account, cur_headless, cur_shared, cur_reused
+            _drop_browser()
+            log("[AI] 启动 AI 识别引擎（%s，账号 %s%s）…" % (
+                "后台无窗口" if headless else "可见浏览器", acc or "默认",
+                "，与生图共用登录态" if shd else "，独立对话登录态"))
+            # 优先接入已在线的浏览器（会话登录保活的那个窗口）；
+            # 不在线才新开。识别直接跑在用户登录的同一个窗口里。
+            pw, ctx, cur_reused = wg.acquire_browser(
+                headless=headless, profile=self._ai_profile(acc, shd))
+            if cur_reused:
+                log("[AI] ✓ 已接入在线浏览器，识别直接复用这个窗口")
+            cur_account = acc
+            cur_headless = headless
+            cur_shared = shd
+
+        while True:
+            job = self._ai_q.get()
+            if job is None:
+                break
+            if job[0] == "__release__":
+                # 生图前的释放请求：优雅关闭常驻浏览器，解除账号 profile
+                # 目录锁（否则生图子进程 launch 同一 profile 会报
+                # 「已在另一个浏览器会话中打开」）。下次识别会自动重开。
+                _drop_browser()
+                try:
+                    job[1].set()
+                except Exception:
+                    pass
+                continue
+            if job[0] == "__prewarm__":
+                # 会话登录完成：把常驻浏览器开起来并打开豆包页面，
+                # 保持在线——识别/生图直接复用这个窗口，不用再扫码。
+                # 登录窗口的浏览器进程可能还没完全释放 profile 目录锁，
+                # 最多重试 3 次（每次失败丢弃实例等 2 秒再开）。
+                ok_pw, last_err = False, ""
+                for _i in range(3):
+                    try:
+                        if ctx is None or cur_account != job[2] or \
+                                cur_headless is None or cur_headless:
+                            _launch(False, job[2], True)
+                        wg.goto_chat(wg.ensure_page(ctx), log=log)
+                        ok_pw = True
+                        break
+                    except Exception as exc:
+                        last_err = str(exc)[:120]
+                        _drop_browser()
+                        time.sleep(2)
+                if ok_pw:
+                    log("[登录] 浏览器已保持在线——识别/生图将直接复用"
+                        "这个窗口")
+                else:
+                    log("[登录] ✗ 浏览器预热失败（下次点「智能识别」会"
+                        "自动重开）：%s" % last_err)
+                try:
+                    job[1].set()
+                except Exception:
+                    pass
+                continue
+            prompt, specs, min_fields, account, group, src, headless, shared = job
+
+            def log(s):
+                self.q.put(("line", str(s).rstrip("\n") + "\n"))
+
+            got, err_kind, raw, code = {}, "", "", 0
+            last_exc = ""
+            scanned_visible = False   # 本次识别是否靠可见窗口扫码救回
+            captcha_solved = False    # 本次识别是否靠可见窗口完成人机验证
+            attempts = 0
+            while attempts < 2:
+                attempts += 1
+                try:
+                    if ctx is None or cur_account != account or \
+                            cur_headless != headless or cur_shared != shared:
+                        _launch(headless, account, shared)
+                    parsed, text, err = wg.run_ai_extract(
+                        ctx, prompt, specs, timeout=120, min_fields=min_fields,
+                        account=account, log=log, headless=cur_headless)
+                    if err == "captcha" and cur_headless:
+                        # 后台模式看不到豆包的人机验证弹层（点选图片+拖拽）
+                        # → 切出可见窗口重试；可见模式下 run_ai_extract 会
+                        # 就地等待用户完成点选
+                        log("[AI] 豆包触发了人机验证（后台模式看不见弹层）"
+                            "→ 切出可见浏览器窗口…")
+                        _launch(False, account, shared)
+                        captcha_solved = True
+                        log("[AI] 请在浏览器窗口里：点选符合描述的图片 → "
+                            "拖到下方 → 点「提交」（最长等 3 分钟）…")
+                        parsed, text, err = wg.run_ai_extract(
+                            ctx, prompt, specs, timeout=120,
+                            min_fields=min_fields, account=account,
+                            log=log, headless=False)
+                    if err == "not_logged_in":
+                        # 登录恢复唯一通道：弹出可见窗口扫码（手动登录）。
+                        # 借登录态/导入画布曾能骗过页面检测，但死会话会让
+                        # 发送静默失败（回车发不出、输入框残留），反而更难
+                        # 排查——回归最直白的方式：未登录就扫码。
+                        _drop_browser()
+                        log("[AI] 账号「%s」登录态失效 → 弹出浏览器窗口，"
+                            "请扫码登录（扫码后需在手机上点「确认」，"
+                            "最长等 5 分钟）…" % (account or "默认"))
+                        _launch(False, account, shared)
+                        try:
+                            ok = wg.wait_login_scan(ctx, seconds=300, log=log)
+                        except Exception:
+                            ok = False   # 扫码窗口被关闭等：不算异常
+                        if ok:
+                            scanned_visible = True
+                            parsed, text, err = wg.run_ai_extract(
+                                ctx, prompt, specs, timeout=120,
+                                min_fields=min_fields, account=account,
+                                log=log, headless=False)
+                        else:
+                            err = "login_scan_timeout"
+                    if err == "send_failed":
+                        if attempts < 2:
+                            # 指令没发出去（输入框残留）：页面状态可疑，
+                            # 直接重开一轮再发（重试轮会重新 goto 聊天页）
+                            log("[AI] 指令未发送成功，自动重试一次…")
+                            continue
+                        # 重试仍发不出去：多半是「会话半死」——页面看着
+                        # 已登录但服务端会话已作废，回车发不出。清 Cookie
+                        # 强制出现登录墙，弹窗重新扫码。
+                        log("[AI] 重试仍发送失败 → 登录会话可能已失效，"
+                            "弹出浏览器窗口重新扫码…")
+                        _drop_browser()
+                        _launch(False, account, shared)
+                        try:
+                            ok = wg.force_relogin_scan(ctx, seconds=300, log=log)
+                        except Exception:
+                            ok = False
+                        if ok:
+                            scanned_visible = True
+                            parsed, text, err = wg.run_ai_extract(
+                                ctx, prompt, specs, timeout=120,
+                                min_fields=min_fields, account=account,
+                                log=log, headless=False)
+                        else:
+                            err = "login_scan_timeout"
+                    got, raw, err_kind = parsed, text, err
+                    code = 0 if not err else 1
+                    break
+                except Exception as exc:
+                    last_exc = "%s: %s" % (type(exc).__name__, exc)
+                    log("[智能识别] 异常（第 %d 次尝试）：%s" % (attempts, last_exc))
+                    # 常驻浏览器可能已损坏：丢弃实例；自动重试一次
+                    _drop_browser()
+                    if attempts >= 2:
+                        err_kind, raw, code = "exception", last_exc, -1
+            if got and (scanned_visible or captcha_solved) and headless:
+                # 靠可见窗口救回（扫码/人机验证）+ 成功，但本次本应后台模式：
+                # 说明无窗口环境容易触发豆包风控 → 自动改回可见浏览器模式
+                self.q.put(("line", "[AI] 后台无窗口模式容易触发豆包风控"
+                            "（人机验证/会话失效），已自动改回可见浏览器模式——"
+                            "下次识别直接用刚才的窗口，更稳定。\n"))
+                self.q.put(("ai_pref", False))
+            self.q.put(("ai_done", (got, err_kind, raw, code, account, group, src)))
+            # 单账号模式：识别浏览器保持在线，生图子进程直接 CDP 复用
+            # 同一个浏览器（同登录态、零目录锁冲突），直到工具退出才关。
+
+    def _apply_ai_fields(self, got, err_kind, raw, code, account, group, src=""):
+        """主线程：把 AI 字段写进板块缓存并组装进③栏；失败给出明确提示。"""
+        self._ai_busy_groups.discard(group)
+        box = self.box_widgets.get(group)
+        try:
+            box["btn"].configure(state="normal")   # 只恢复本板块按钮
+        except Exception:
+            pass
+        if not got:
+            tips = {
+                "not_logged_in": "账号「%s」登录态已失效。\n工具已自动弹出浏览器窗口让你扫码；"
+                                 "若当时没扫，请再点一次「🤖 智能识别」——"
+                                 "会重新弹窗扫码（手机上需点「确认」），"
+                                 "登录一次长期复用。" % (account or "默认"),
+                "login_scan_timeout": "扫码登录超时（5 分钟内未完成，或扫码后没在"
+                                      "手机上点「确认」）。\n请再点一次「🤖 智能识别」"
+                                      "重试。",
+                "captcha": "豆包弹出了人机验证（点选图片），且 3 分钟内未完成。\n"
+                           "请再点一次「🤖 智能识别」——会自动切出可见浏览器窗口，"
+                           "在窗口里：点选符合描述的图片 → 拖到下方 → 点「提交」，"
+                           "识别会自动继续。",
+                "empty_fields": "豆包返回了字段全空的模板——通常是页面未登录或描述没送达。\n"
+                                "请重试一次，若仍出现请把项目目录的 ai_last_reply.txt 发给开发者。",
+                "send_failed": "指令始终发送不出去（输入框有残留）——通常是登录会话"
+                               "已失效（页面看着已登录，服务端不认）。\n"
+                               "工具已自动弹出浏览器窗口让你重新扫码；若当时没扫，"
+                               "请再点一次「🤖 智能识别」即可。",
+                "login_recovered": "登录态已失效，但工具已自动恢复登录。\n请再点一次「🤖 智能识别」即可正常识别。",
+                "no_input": "没找到豆包聊天输入框，界面可能改版了（把日志发我，我适配）。",
+                "timeout": "等待豆包回复超时，请重试或检查网络。",
+                "parse_empty": "豆包回复里没能解析出字段。\n完整回复原文已保存到项目目录的 "
+                               "ai_last_reply.txt，\n把该文件发给开发者即可定位回复格式问题。",
+                "exception": "识别过程出错（浏览器异常或网络中断，已自动重试仍失败）。",
+            }
+            msg = tips.get(err_kind, "未识别到有效字段。请确认：①账号已登录 ②豆包网页能正常对话。")
+            if err_kind == "exception" and (raw or "").strip():
+                msg += "\n\n异常详情：\n" + str(raw).strip()[:300]
+            self.log_write("[智能识别] 失败（%s）：%s\n" % (err_kind or "unknown", msg))
+            if box is not None:
+                box["stat"].configure(text="✗ 识别失败，可重试（不影响其他板块）")
+            self.status.configure(text="智能识别未成功（保留原有内容）", foreground="#b06a2c")
+            messagebox.showwarning("智能识别", msg, parent=self.root)
+            return
+
+        # 字段写入板块缓存（AI 给了值就覆盖），组装进③栏对应【板块】分段
+        kind = self._box_kind(group)
+        fields = dict(self.box_fields.get(group) or {})
+        fields.update({k: str(v).strip() for k, v in got.items() if str(v).strip()})
+        nk = db.TPL[kind]["name_key"]
+        name_val = (fields.get(nk) or "").strip()
+        src_s = (src or "").strip()
+        wname = self.box_widgets.get(group, {}).get("name")
+        if name_val:
+            # 名称校验：AI 返回的名称必须能在描述原文中找到（防编造，
+            # 此前"林七七"被识别成"沈青霜"导致图片标题与文件名全错）
+            if src_s and name_val not in src_s:
+                self.log_write(
+                    "[智能识别] ⚠ 名称「%s」未在描述原文中出现——可能被 AI 改写。"
+                    "已填入「命名」框，请核对：直接改成描述里的原名后按回车，"
+                    "再点「🔗 合并 → 提示词」\n" % name_val)
+            elif not src_s:
+                self.log_write("[智能识别] 名称「%s」无法与描述比对（描述未回传）\n"
+                               % name_val)
+            # AI 名称同步进命名框（可手改，回车重新组装）
+            if wname is not None:
+                wname.delete(0, "end")
+                wname.insert(0, name_val)
+        else:
+            # AI 没认出名称：保留命名框现值（可能是用户手改的），但明确提示
+            if wname is not None and not wname.get().strip():
+                self.log_write("[智能识别] ⚠ 未识别到名称字段「%s」：图片将按时间戳"
+                               "命名，可在「命名」框手填后按回车重新组装\n" % nk)
+        self.box_fields[group] = fields
+        res = self.assemble_box(kind, fields, group=group)
+        q = ax.check_fields(got, self._collect_field_specs(kind))
+        self.log_write(
+            "\n[智能识别] 完成：「%s」板块 %d 个字段回填（存疑 %d 项%s），"
+            "已组装进③栏【%s】段\n" % (
+                group, len(got), len(q["suspicious"]),
+                "：" + "、".join(q["suspicious"]) if q["suspicious"] else "", group))
+        for key, val in got.items():
+            v_show = val if len(val) <= 46 else val[:46] + "…"
+            self.log_write("        %s：%s%s\n" % (
+                key, v_show, "  ⚠存疑" if key in q["suspicious"] else ""))
+        if box is not None:
+            box["stat"].configure(text="✓ %d 字段（存疑 %d）｜命名 %s" % (
+                len(got), len(q["suspicious"]), res["name"] or "未命名"))
         self.status.configure(
-            text="资产提取完成：%s｜填入 %d 个字段，可微调后重新组装" % (
-                res["tpl_label"], len(res["matched"])),
-            foreground="#0a7d32")
+            text="🤖 智能识别完成：「%s」板块 %d 字段已写入③栏【%s】段，"
+                 "点「🔗 合并 → 提示词」后出图" % (group, len(got), group),
+            foreground="#6b3fa0")
+        # 完成弹窗通知（后台模式下用户看不到浏览器动作，必须显式告知）
+        if not getattr(self, "selftest_mode", False):
+            notes = ["全部字段无存疑"]
+            if q["suspicious"]:
+                notes = ["⚠ 存疑 %d 项：%s" % (
+                    len(q["suspicious"]), "、".join(q["suspicious"]))]
+            if name_val and src_s and name_val not in src_s:
+                notes.append("⚠ 名称「%s」可能被 AI 改写，"
+                             "请在「命名」框核对后按回车重新组装" % name_val)
+            elif not name_val:
+                notes.append("⚠ 未识别到名称：图片将按时间戳命名，"
+                             "可在「命名」框手填后按回车重新组装")
+            messagebox.showinfo(
+                "智能识别完成",
+                "「%s」板块识别完成：%d 个字段已写入③栏【%s】段。\n"
+                "命名：%s\n\n%s\n\n下一步：点「🔗 合并 → 提示词」→ 开始生成。" % (
+                    group, len(got), group, name_val or "未命名（时间戳）",
+                    "\n".join(notes)),
+                parent=self.root)
+
+    # ---------------- 🧩 合成区 ----------------
+    def _seg_text(self, which: str) -> str:
+        w = {"style": "seg_style", "asset": "seg_asset"}.get(which)
+        t = getattr(self, w, None) if w else None
+        return t.get("1.0", "end").strip() if t is not None else ""
+
+    def seg_set_style(self):
+        """左区风格启用/切换后，把风格定义块自动填进①栏（覆盖旧内容）；
+        清除风格时同步清空①栏。"""
+        block = self._style_block().strip()
+        if not hasattr(self, "seg_style"):
+            return
+        self.seg_style.delete("1.0", "end")
+        if block:
+            self.seg_style.insert("1.0", block)
+            self.seg_use["style"].set(True)
+
+    def seg_merge(self):
+        """按勾选合并①③栏（未勾/空栏跳过）→ 写入提示词框。
+
+        ③栏永远只有最新一轮识别的内容（点击板块「🤖 智能识别」时自动
+        清空旧内容），合并 = ①风格块在前 + ③资产提示词 → 提示词框。
+        """
+        parts = []
+        if self.seg_use["style"].get() and self._seg_text("style"):
+            parts.append(self._seg_text("style"))
+        if self.seg_use["asset"].get() and self._seg_text("asset"):
+            parts.append(self._seg_text("asset"))
+        if not parts:
+            messagebox.showinfo(
+                "合成",
+                "勾选的栏都是空的。\n\n先在板块描述框粘贴描述并点该板块的"
+                "「🤖 智能识别」，结果会自动写入③栏，再回来合并。",
+                parent=self.root)
+            return
+        merged = "\n\n".join(parts)
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", merged)
+        self.log_write("[合成] 已合并 %d 栏（共 %d 字）→ 提示词，"
+                       "点「开始生成」出图\n" % (len(parts), len(merged)))
+        self.status.configure(text="已合并 %d 栏到提示词，点「开始生成」出图" % len(parts),
+                              foreground="#0a7d32")
+
+    def _reset_asset_output(self, group):
+        """点击板块「🤖 智能识别」时：清空上一轮识别产物，等待新结果回填。
+
+        用户要求（2026-12-03）：识别 = 全新一轮——③栏旧内容、各板块缓存
+        字段、命名框全部清掉，避免旧资产残留在③栏/新识别的字段里串图。
+        板块描述框保留（用户可能重复使用同一描述）。
+        """
+        if getattr(self, "seg_asset", None) is not None:
+            self.seg_asset.delete("1.0", "end")
+        self.box_fields = {}
+        self.box_outputs = {}
+        self._last_kind = None
+        for g, wgt in self.box_widgets.items():
+            wgt["name"].delete(0, "end")
+            wgt["stat"].configure(
+                text="排队识别中…" if g == group else "")
+        self.log_write("[③栏] 已清空上一轮识别内容，等待「%s」板块新结果回填…\n"
+                       % group)
+
+    def seg_clear(self):
+        """清空合成区与各板块内容（含描述框）。"""
+        for name in ("seg_style", "seg_asset"):
+            t = getattr(self, name, None)
+            if t is not None:
+                t.delete("1.0", "end")
+        for wgt in self.box_widgets.values():
+            wgt["src"].delete("1.0", "end")
+            wgt["stat"].configure(text="")
+            wgt["name"].delete(0, "end")
+        self.box_fields = {}
+        self.box_outputs = {}
 
     def _current_name(self) -> str:
-        """当前模式的图片命名：剧集模板/角色资产取表单名称，普通模式取命名框。"""
-        mode = self.mode.get()
-        if mode == "drama":
-            w = self.dfields.get(db.TPL[self._drama_kind_key()]["name_key"])
-            return w.get().strip() if w else ""
-        if mode == "char":
-            return self.fields["name"].get().strip()
-        return self.name_entry.get().strip()
+        """当前图片命名：剧集模式取最近组装板块的名称字段。"""
+        kind = self._last_kind or self._box_kind("人物")
+        key = db.TPL[kind]["name_key"]
+        f = self.box_fields.get(self._group_of_kind(kind)) or {}
+        return (f.get(key) or "").strip()
 
-    # ---------------- 角色资产 ----------------
+    # ---------------- 角色资产（已取消，方法保留空实现兼容旧引用） ----------------
     def _collect_form(self):
-        return {k: w.get().strip() for k, w in self.fields.items()}
+        return {}
 
     def _fill_form(self, data: dict):
-        for k, w in self.fields.items():
-            v = str(data.get(k) or "")
-            if isinstance(w, ttk.Combobox):
-                if v in (w["values"] or ()):
-                    w.set(v)
-            else:
-                w.delete(0, "end")
-                if v:
-                    w.insert(0, v)
+        pass
 
     def _clear_form(self):
-        """清空角色表单（下拉框恢复默认值）。"""
-        for k, w in self.fields.items():
-            if isinstance(w, ttk.Combobox):
-                w.set({"style": "电影感3D", "intensity": "鲜明"}.get(k, ""))
-            else:
-                w.delete(0, "end")
+        pass
 
     def paste_extract(self):
-        """读取剪贴板中的人物描述，智能识别并自动填写角色表单。"""
-        try:
-            text = (self.root.clipboard_get() or "").strip()
-        except tk.TclError:
-            text = ""
-        if not text:
-            messagebox.showinfo(
-                "智能识别",
-                "剪贴板没有文本。\n\n请先复制一段人物描述，例如：\n"
-                "苏映雪，24岁女剑客，黑色高马尾，月白色劲装，左腰挂长剑，"
-                "气质冷静，2D动画风格\n\n然后点「粘贴识别填表」。")
-            return
-        if len(text) > 2000:
-            text = text[:2000]
-        res = se.extract_character(text)
-        if not res["fields"]:
-            messagebox.showwarning(
-                "智能识别",
-                "没有从描述中识别出可填写的字段。\n\n描述示例：\n"
-                "苏映雪，24岁女剑客，黑色高马尾，月白色劲装，左腰挂长剑，"
-                "气质冷静，2D动画风格")
-            return
-        self._clear_form()
-        self._fill_form(res["fields"])
-        if not res["fields"].get("gender"):
-            self.log_write("[识别] ⚠ 未识别到性别：描述里似乎没有男女信息，"
-                           "建议在「性别」框手动选择，避免出图性别不明\n")
-        lines = ["[识别] 从剪贴板识别出 %d 个字段（描述 %d 字）：" % (
-            len(res["matched"]), res["text_len"])]
-        for k, v in res["matched"]:
-            v_show = v if len(v) <= 50 else v[:50] + "…"
-            lines.append("        %s：%s" % (se.FIELD_LABELS.get(k, k), v_show))
-        self.log_write("\n".join(lines) + "\n")
-        self.assemble_character()
-        self.status.configure(
-            text="识别完成：填入 %d 个字段并已组装提示词，可微调后点「开始生成」" % len(res["matched"]),
-            foreground="#0a7d32")
+        """角色资产功能已取消：粘贴识别填表不再可用。"""
+        messagebox.showinfo("提示", "角色资产功能已取消。\n请使用剧集资产三板块的"
+                            "「🤖 智能识别」。")
 
     def assemble_character(self):
-        form = self._collect_form()
-        follow = self._follow_name(bool(self.follow_char.get()))
-        lkey = self._layout_key_for("character")
-        result = cb.build_character_prompt(form, follow_style=follow, layout_key=lkey)
-        text = self._style_block() + result["positive"] if follow else result["positive"]
-        self.prompt.delete("1.0", "end")
-        self.prompt.insert("1.0", text)
-        _lv, _ll = ltm.choices()
-        # 版式建议画幅：竖版全息设定板 → 9:16，其余 16:9
-        lkey_val = _lv[self.layout_cb_index.get()] if 0 <= self.layout_cb_index.get() < len(_lv) else "standard"
-        self.ratio.set("9:16" if lkey_val == "vertical_sheet" else "16:9")
-        note = "" if not result["over_limit"] else "  ⚠ 超出 4000 字符预算"
-        self.char_stat.configure(text="正向 %d 字 + 负面 %d 字 = %d%s" % (
-            len(result["positive"]), len(result["negative"]),
-            result["char_count"], note))
-        ltxt = ("，展板版式「%s」" % self._layout_cb_text()) if lkey not in ("standard", None) else ""
-        self.log_write("[角色] 已组装提示词：%s（画幅 %s%s%s）\n" % (
-            form.get("name") or "未命名角色", self.ratio.get(),
-            "，风格跟随「%s」" % follow if follow else "", ltxt))
+        """角色资产功能已取消。"""
+        return None
 
     # ---------------- 日志 / 队列 ----------------
     def log_write(self, text: str):
@@ -1991,6 +2427,19 @@ class App:
         self.log.insert("end", text)
         self.log.see("end")
         self.log.configure(state="disabled")
+        # 同步落盘：出问题时有完整日志可查（gui_log.txt），不再靠截图
+        fp = getattr(self, "_log_fp", None)
+        if fp is None:
+            try:
+                fp = self._log_fp = open(
+                    HERE / "gui_log.txt", "a", encoding="utf-8", buffering=1)
+            except Exception:
+                fp = self._log_fp = False
+        if fp:
+            try:
+                fp.write(text)
+            except Exception:
+                pass
 
     def _poll(self):
         try:
@@ -2020,6 +2469,14 @@ class App:
                         self.listbox.insert(0, payload)
                 elif tag == "refresh_accounts":
                     self.refresh_accounts()
+                elif tag == "ai_done":
+                    self._apply_ai_fields(*payload)
+                elif tag == "ai_pref":
+                    # AI 线程请求改后台模式开关（主线程执行，tk 变量安全）
+                    try:
+                        self.ai_headless.set(bool(payload))
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
         if self.running and self.phase_info:
@@ -2057,6 +2514,15 @@ class App:
             self.account_cb.set(cur)
         else:
             self.account_cb.set(values[0] if values else "默认")
+        # 同步 AI 对话账号下拉（保留用户已选的指定账号）
+        if hasattr(self, "ai_account_cb"):
+            ai_cur = self.ai_account_cb.get()
+            ai_vals = ["跟随账号池"] + values
+            self.ai_account_cb["values"] = ai_vals
+            if ai_cur in ai_vals:
+                self.ai_account_cb.set(ai_cur)
+            else:
+                self.ai_account_cb.current(0)
 
     def _next_account(self, tried):
         """按列表顺序返回第一个未试过的账号；全部试过返回 None。"""
@@ -2082,9 +2548,28 @@ class App:
         self.log_write("[账号] 登录完成后窗口可关闭，账号会自动登记。\n")
         threading.Thread(target=self._add_account_worker, args=(name, fresh), daemon=True).start()
 
+    def relogin_account(self):
+        """重新登录账号池中选中的账号（Cookie 失效/过期时用）。"""
+        name = self.account_cb.get().strip()
+        if not name:
+            messagebox.showinfo("重新登录", "请先在账号池下拉框选择要重新登录的账号。")
+            return
+        fresh = messagebox.askyesno(
+            "重新登录「%s」" % name,
+            "用哪种方式重新登录？\n\n"
+            "是 → 打开浏览器扫码登录（工作台登录态失效时选这个，最稳）\n"
+            "否 → 先尝试搬运工作台登录态，失败再扫码")
+        self.log_write("[账号] 正在为「%s」重新打开登录窗口（%s）…\n" % (
+            name, "扫码登录" if fresh else "先搬运后扫码"))
+        self.log_write("[账号] 登录完成后窗口可关闭。\n")
+        threading.Thread(target=self._add_account_worker,
+                         args=(name, fresh), daemon=True).start()
+
     def _add_account_worker(self, name, fresh=False):
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        cmd = worker_cmd(["login", "--account", name])
+        # 「默认」账号对应 webgen 的缺省 profile，不传 --account
+        login_args = ["login"] if name == "默认" else ["login", "--account", name]
+        cmd = worker_cmd(login_args)
         if fresh:
             cmd.append("--fresh")
         try:
@@ -2138,6 +2623,17 @@ class App:
     # ---------------- 生成 ----------------
     def start(self):
         if self.running:
+            return
+        # 单账号常驻浏览器：识别浏览器在线时，生图子进程通过 CDP 直接
+        # 复用同一个浏览器（同登录态、零目录锁冲突），无需先关闭它。
+        # 仅当识别任务进行中才互斥（同一个浏览器不能同时干两件事）。
+        if (getattr(self, "ai_shared", None) and self.ai_shared.get()
+                and self._ai_busy_groups):
+            messagebox.showwarning(
+                "提示",
+                "智能识别进行中：识别与生图用的是同一个浏览器，"
+                "不能同时进行。\n\n请等识别完成后再点「开始生成」。",
+                parent=self.root)
             return
         text = self.prompt.get("1.0", "end").strip()
         if not text:
@@ -2237,9 +2733,117 @@ class App:
             error_kind = (result or {}).get("error_kind") or ""
         return code, result, error_kind
 
+    def session_login(self):
+        """手动会话登录：弹浏览器扫码，登录态存进账号数据目录长期复用。
+
+        共用账号模式用账号池选中的账号；独立对话模式优先用「对话账号」
+        下拉里指定的账号（跟随账号池则仍用账号池账号）。
+        """
+        name = self.account_cb.get().strip() or "默认"
+        if not (getattr(self, "ai_shared", None) and self.ai_shared.get()):
+            ai = self.ai_account_cb.get()
+            if ai and ai != "跟随账号池":
+                name = ai
+        self.log_write("[登录] 手动会话登录「%s」：请在弹出的浏览器里扫码"
+                       "（手机上点「确认」）。登录成功后浏览器保持在线，"
+                       "智能识别/生图直接复用这个窗口。\n" % name)
+        threading.Thread(target=self._session_login_worker,
+                         args=(name,), daemon=True).start()
+
+    def _drain_login_stdout(self, proc):
+        """持续排空登录保活进程的输出管道（读到登录成功标志后调用）。
+
+        保活进程会一直运行（维持浏览器在线），输出没人读会把管道
+        塞满导致进程卡死；后台线程持续排空，消息继续进日志面板。
+        """
+        def _run():
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip("\n")
+                    if line:
+                        self.q.put(("line", line + "\n"))
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _session_login_worker(self, name):
+        """手动会话登录：弹浏览器扫码。登录成功后该浏览器保持在线
+        （登录进程保活），识别/生图通过 CDP 直接复用这个窗口。"""
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        login_args = ["login"] if name == "默认" else ["login", "--account", name]
+        cmd = worker_cmd(login_args)
+        ok = False
+        try:
+            proc = subprocess.Popen(cmd, creationflags=POPEN_FLAGS,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    bufsize=1, env=env, cwd=str(HERE))
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line:
+                    self.q.put(("line", line + "\n"))
+                # 登录成功标志出现即算完成：进程继续保活浏览器，
+                # 不等它退出（它要一直活着维持窗口在线）
+                if "登录成功" in line or "已登录（登录态有效）" in line:
+                    ok = True
+                    break
+        except Exception as exc:
+            self.q.put(("line", "[登录] 打开登录窗口失败：%s\n" % exc))
+        if ok:
+            self._drain_login_stdout(proc)
+            self.q.put(("line", "[登录] 「%s」✓ 登录成功，浏览器保持在线——"
+                        "直接点「🤖 智能识别」即可\n" % name))
+            self.q.put(("refresh_accounts", None))
+        else:
+            self.q.put(("line", "[登录] 「%s」✗ 登录未完成"
+                        "（超时或窗口被关闭）\n" % name))
+
+    def _login_account_blocking(self, name):
+        """生图报未登录时的自动恢复：打开登录窗口扫码。
+
+        读到「登录成功」标志即返回 True（登录进程继续保活浏览器，
+        生图重试通过 CDP 直接复用这个在线窗口）；超时/失败返回 False
+        并清理残留进程。cmd_login 自带 5 分钟扫码超时。
+        """
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        login_args = ["login"] if name == "默认" else ["login", "--account", name]
+        cmd = worker_cmd(login_args)
+        ok, rc = False, None
+        try:
+            proc = subprocess.Popen(cmd, creationflags=POPEN_FLAGS,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    bufsize=1, env=env, cwd=str(HERE))
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line:
+                    self.q.put(("line", line + "\n"))
+                if "登录成功" in line or "已登录（登录态有效）" in line:
+                    ok = True
+                    break   # 进程继续保活浏览器
+            rc = proc.poll()
+        except Exception as exc:
+            self.q.put(("line", "[账号] 打开登录窗口失败：%s\n" % exc))
+            return False
+        if ok:
+            self._drain_login_stdout(proc)
+            return True
+        # 失败/超时：清掉登录进程与残留浏览器，避免占着账号目录
+        try:
+            if rc is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            wg._kill_stale_profile_browsers(wg.account_dir(name))
+        except Exception:
+            pass
+        return False
+
     def _worker(self, opts):
         total = len(opts["tasks"])
         ok_n = fail_n = 0
+        login_tried = set()   # 每个账号只自动弹登录窗重试一次，防死循环
         for i, task in enumerate(opts["tasks"], 1):
             head = task["prompt"][:30] + ("…" if len(task["prompt"]) > 30 else "")
             self.q.put(("line", "\n===== 任务 %d/%d：%s\n" % (i, total, head)))
@@ -2261,9 +2865,17 @@ class App:
                             account, (err[:90] or "额度错误"), nxt)))
                         account = nxt
                         continue
+                if error_kind == "not_logged_in" and account not in login_tried:
+                    login_tried.add(account)
+                    self.q.put(("line", "[账号] 「%s」未登录 → 自动打开登录窗口，"
+                                "请扫码登录（最长等 5 分钟，手机上需点「确认」）…\n" % account))
+                    if self._login_account_blocking(account):
+                        continue   # 登录成功，同一账号重试生图
+                    self.q.put(("line", "[账号] 「%s」登录未完成/超时，任务终止。\n" % account))
                 fail_n += 1
                 if error_kind == "not_logged_in":
-                    self.q.put(("line", "[账号] 「%s」未登录：请先在账号池添加并登录该账号\n" % account))
+                    self.q.put(("line", "[账号] 「%s」未登录：请点「重新登录」扫码后重试，"
+                                "或换一个账号\n" % account))
                 self.q.put(("line", "[失败] 任务 %d/%d 未成功（退出码 %s，详见上方日志）\n" % (i, total, code)))
                 break
         self.q.put(("phase", (total, total, "done")))
@@ -2353,6 +2965,10 @@ def main():
         ensure_styles_file()
         root = tk.Tk()
         app = App(root)
+        # 自测模式屏蔽所有交互弹窗（seg_merge 空段提示等），避免卡住断言流程
+        messagebox.showinfo = lambda *a, **k: None
+        messagebox.showwarning = lambda *a, **k: None
+        messagebox.showerror = lambda *a, **k: None
         # 密令编解码：往返一致、空值/坏值安全（纯函数，不碰用户配置）
         for _s in ("123456", " mushroom ", "蘑菇密令"):
             assert _passcode_decode(_passcode_encode(_s)) == _s
@@ -2365,37 +2981,56 @@ def main():
         assert resolve_output_dir(str(RESULTS)) == RESULTS.resolve()
         assert app.output_entry.get() == str(app.output_dir)
         assert len(app.styles) == 275, "style count=%d" % len(app.styles)
-        assert sum(1 for s in app.styles if s["tag"] == "场景风格") == 24
-        assert sum(1 for s in app.styles if s["tag"] == "道具风格") == 18
-        assert sum(1 for s in app.styles if s["tag"] == "艺术风格") == 36
-        app.tag_var.set("华丽幻想")
+        assert sum(1 for s in app.styles
+                   if style_category(s["name"])[0] == "场景风格") == 24
+        assert sum(1 for s in app.styles
+                   if style_category(s["name"])[0] == "道具风格") == 18
+        assert sum(1 for s in app.styles
+                   if style_category(s["name"])[0] == "艺术风格") == 36
+        # 两级分类：大类→小类（华丽幻想 3 变体前缀合并为 9 个）
+        app.big_var.set("华丽幻想")
+        app._on_big_change()
+        assert app.style_list.size() == 9, "华丽幻想 count=%d" % app.style_list.size()
+        # 真人 61 + 真人古代风格 + 现代真人风格（早期无前缀，已归入）= 63
+        app.big_var.set("真人")
+        app._on_big_change()
+        assert app.style_list.size() == 63, "真人 count=%d" % app.style_list.size()
+        app.small_var.set("玄幻修仙")
         app.refresh_styles()
-        assert app.style_list.size() == 3, "华丽幻想 count=%d" % app.style_list.size()
-        app.tag_var.set("华丽幻想3D")
+        assert app.style_list.size() == 4, "真人·玄幻修仙 count=%d" % app.style_list.size()
+        app.small_var.set("科幻末世")
         app.refresh_styles()
-        assert app.style_list.size() == 4, "华丽幻想3D count=%d" % app.style_list.size()
-        app.tag_var.set("华丽幻想仿真人")
+        assert app.style_list.size() == 2, "真人·科幻末世 count=%d" % app.style_list.size()
+        app.small_var.set("海外剧")
         app.refresh_styles()
-        assert app.style_list.size() == 2, "华丽幻想仿真人 count=%d" % app.style_list.size()
-        assert app.tag_var.set("真人") or True
-        app.tag_var.set("真人")
+        assert app.style_list.size() == 20, "真人·海外剧 count=%d" % app.style_list.size()
+        app.small_var.set("古代宫廷")
         app.refresh_styles()
-        assert app.style_list.size() == 61
+        assert app.style_list.size() == 11, "真人·古代宫廷 count=%d" % app.style_list.size()
+        app.small_var.set("全部")
+        app.refresh_styles()
+        assert app.style_list.size() == 63
         # 账号池断言
         assert app.account_cb.get() == "默认", app.account_cb.get()
         assert app._account_list()[0] == "默认"
+        before_accounts = app._account_list()
         wg.register_account("自检号")
         try:
-            assert app._account_list() == ["默认", "自检号"], app._account_list()
-            assert app._next_account(["默认"]) == "自检号"
-            assert app._next_account(["默认", "自检号"]) is None
-            assert app._next_account([]) == "默认"
+            after_accounts = app._account_list()
+            assert "自检号" in after_accounts, after_accounts
+            assert len(after_accounts) == len(before_accounts) + 1, (
+                before_accounts, after_accounts)
+            first = app._next_account(["默认"])
+            assert first in after_accounts and first != "默认", first
+            assert app._next_account(after_accounts) is None
+            assert app._next_account([]) == after_accounts[0]
         finally:
-            wg.save_accounts([a for a in wg.load_accounts() if a.get("name") != "自检号"])
+            wg.save_accounts([a for a in wg.load_accounts()
+                              if a.get("name") != "自检号"])
         app.refresh_accounts()
         assert app.account_cb.get() == "默认"
         # 静默执行与进度条断言
-        assert app.silent.get() is True
+        assert app.silent.get() is False   # 后台静默已取消：生图复用在线浏览器
         assert hasattr(app, "progress") and hasattr(app, "phase_info")
         app.progress.set_target(0.5)
         app.phase_info = ((1, 2, "gen"), time.time() - 30)
@@ -2419,34 +3054,23 @@ def main():
         t0 = app.progress.target
         app.progress._loop()                  # 一次 tick 应产生虚推进
         assert app.progress.target > t0, (t0, app.progress.target)
-        # 角色资产模式断言
+        # 模式已精简：普通生图/角色资产取消，永远处于剧集资产模式
         app.mode.set("char")
         app.switch_mode()
-        app._fill_form({"name": "测试角色", "gender": "女", "age": "25岁",
-                        "occupation": "剑客", "hair": "黑长直", "style": "2D动画"})
-        app.assemble_character()
-        text = app.prompt.get("1.0", "end").strip()
-        assert "四种视图" in text and "测试角色" in text and "2D动画" in text
-        assert app.ratio.get() == "16:9"
-        # 性别识别增强：代词「她/他」与修仙称呼
+        assert app.mode.get() == "drama"
+        assert not hasattr(app, "char_frame") and not hasattr(app, "fields")
+        assert not hasattr(app, "prow") and not hasattr(app, "batch_cb")
+        # 性别识别增强：代词「她/他」与修仙称呼（规则引擎保留回归）
         assert se.extract_character("苏映雪，太虚宗大师姐，一袭月白劲装")["fields"]["gender"] == "女"
         assert se.extract_character("她是青云宗弟子，眉眼清冷")["fields"]["gender"] == "女"
         assert se.extract_character("林师兄，钢制盔甲，身材魁梧")["fields"]["gender"] == "男"
-        # 角色资产跟随左区风格库（完整风格定义块注入 + 内置画风替换 + 浅灰展板底色）
+        # 风格前缀注入逻辑（_final_prompt）保留回归
         app.current_style = {"name": "测试风格", "remark": "梦幻童话柔光测试内容"}
         app.use_style.set(True)
-        app.follow_char.set(True)
-        app.assemble_character()
-        ctext = app.prompt.get("1.0", "end").strip()
-        assert ctext.startswith("风格定义【测试风格】："), ctext[:40]
-        assert "梦幻童话柔光测试内容" in ctext and "写实摄影感" not in ctext
-        assert "浅灰色纯色棚拍展板底色" in ctext
-        # 生成时不再重复拼风格前缀
-        assert app._final_prompt(ctext) == ctext
-        app.follow_char.set(False)
-        app.assemble_character()
-        nptext = app.prompt.get("1.0", "end")
-        assert "浅灰背景" in nptext and not nptext.strip().startswith("风格定义")
+        assert app._final_prompt("风格定义【测试风格】：\n内容") == "风格定义【测试风格】：\n内容"
+        injected = app._final_prompt("一只猫")
+        assert injected.startswith("风格定义【测试风格】："), injected[:40]
+        assert "梦幻童话柔光测试内容" in injected and "一只猫" in injected
         # 智能识别断言
         r = se.extract_character("苏映雪，24岁女剑客，黑色高马尾，月白色劲装，"
                                  "左腰挂长剑，右腕缠绷带，气质冷静，2D动画风格")
@@ -2456,17 +3080,6 @@ def main():
         assert "劲装" in f["outfit"] and "绷带" in f["accessories"]
         assert "马尾" in f["hair"] and f["color"] == "月白"
         assert f.get("extra", "") == "", f.get("extra")
-        # 粘贴识别端到端（剪贴板 → 填表 → 组装）
-        root.clipboard_clear()
-        root.clipboard_append("名叫白玖的16岁少女刺客，银白色长发扎成双马尾，"
-                              "紫眸，穿黑色紧身短打，腰间挂着匕首，气质高冷，"
-                              "定格动画风格")
-        app.paste_extract()
-        ff = app._collect_form()
-        assert ff["name"] == "白玖" and ff["age"] == "16岁", ff
-        assert ff["gender"] == "女" and ff["occupation"] == "刺客"
-        assert ff["style"] == "手工定格" and "匕首" in ff["accessories"]
-        assert "四种视图" in app.prompt.get("1.0", "end")
         # 剧集模板：十二套组装断言（含场景多机位设定板 + 三套资产提取模板）
         for kind in db.TPL_ORDER:
             f = {k: v for k, _l, v in db.TPL[kind]["fields"]}
@@ -2474,41 +3087,60 @@ def main():
             assert "【" not in r["positive"], kind
             assert r["name"], kind
             assert "画面避免" in r["positive"] and r["name"] in r["positive"]
-        # 剧集模板：模式切换 + 组装 + 命名
+        # 剧集资产：模式切换 + 三板块 UI 断言
         app.mode.set("drama")
         app.switch_mode()
-        assert app.dform_grid.winfo_children()
-        assert len(app.dfields) >= 8
-        app.dfields["角色名"].delete(0, "end")
-        app.dfields["角色名"].insert(0, "张三")
-        app.assemble_drama()
-        ptext = app.prompt.get("1.0", "end").strip()
-        assert "张三" in ptext and "画面避免" in ptext and "中式" in ptext
+        assert set(app.box_widgets) == {"人物", "场景", "道具"}
+        assert app._box_kind("人物") == "character"
+        assert app._box_kind("场景") == "scenesheet"
+        assert app._box_kind("道具") == "propsheet"
+        # 填空表单已整体剔除：不存在 dfields/dform_grid/「粘贴识别填表」
+        assert not hasattr(app, "dfields") and not hasattr(app, "dform_grid")
+        assert not hasattr(app, "paste_extract_drama")
+        assert not hasattr(app, "paste_extract_asset")
+        # 板块组装（模拟 AI 回填字段）：人物板块
+        fchar = {k: v for k, _l, v in db.TPL["character"]["fields"]}
+        fchar["角色名"] = "张三"
+        fchar["性别"] = "女"
+        app.box_fields["人物"] = dict(fchar)
+        res_c = app.assemble_box("character", fchar, group="人物")
+        atext = app.seg_asset.get("1.0", "end").strip()
+        assert atext.startswith("【人物】") and "张三" in atext and "画面避免" in atext
+        assert "中式" in atext
         assert app.ratio.get() == "16:9"
         assert app._current_name() == "张三"
-        # 性别填空：组装进提示词；留空时不残留占位符（上方无【断言已覆盖）
-        app.dfields["性别"].delete(0, "end")
-        app.dfields["性别"].insert(0, "女")
-        app.assemble_drama()
-        assert "，女，" in app.prompt.get("1.0", "end")
-        app.dfields["性别"].delete(0, "end")
-        app.drama_kind.set(db.TPL["prop"]["label"])
-        app.rebuild_drama_form()
-        assert "道具名" in app.dfields
-        # 剧集模板：内景四宫格断言
-        app.drama_kind.set(db.TPL["interior"]["label"])
-        app.rebuild_drama_form()
-        app.assemble_drama()
-        ptext = app.prompt.get("1.0", "end").strip()
-        assert "四宫格" in ptext and "多机位" in ptext and "五行超长横向" not in ptext
-        # 场景多机位设定板：1主图+8视角，识别可自动判定
-        app.drama_kind.set(db.TPL["scenesheet"]["label"])
-        app.rebuild_drama_form()
-        app.assemble_drama()
-        ptext = app.prompt.get("1.0", "end").strip()
-        assert "多机位场景设计参考板" in ptext and "3行×3列九宫格" in ptext
-        assert "02正面入口" in ptext and "空间结构分析图" in ptext
-        assert "虚幻引擎级实时光线追踪" in ptext and "材质带时间痕迹" not in ptext
+        # 性别留空不残留占位符
+        fchar2 = {k: v for k, _l, v in db.TPL["character"]["fields"]}
+        fchar2["角色名"] = "张三"
+        app.box_fields["人物"] = dict(fchar2)
+        app.assemble_box("character", fchar2, group="人物")
+        assert "，女，" not in app.seg_asset.get("1.0", "end")
+        # 场景板块：内景/多机位设定板组装（模板细节断言针对场景段自身）
+        fsc = {k: v for k, _l, v in db.TPL["scenesheet"]["fields"]}
+        app.box_fields["场景"] = dict(fsc)
+        res_sc = app.assemble_box("scenesheet", fsc, group="场景")
+        sctext = res_sc["positive"]
+        assert "多机位场景设计参考板" in sctext and "3行×3列九宫格" in sctext
+        assert "02正面入口" in sctext and "空间结构分析图" in sctext
+        assert "虚幻引擎级实时光线追踪" in sctext and "材质带时间痕迹" not in sctext
+        atext = app.seg_asset.get("1.0", "end")
+        assert atext.strip().startswith("【人物】") and "【场景】" in atext  # 分段渲染
+        # 道具板块（用户实测问题：描述是道具 → 按道具模板提取，不窜成人物）
+        fpr = {k: v for k, _l, v in db.TPL["propsheet"]["fields"]}
+        fpr["资产名"] = "冰霜长剑"
+        fpr["资产类型"] = "长剑神兵"
+        fpr["意境诗句"] = "寒光凝霜"
+        app.box_fields["道具"] = dict(fpr)
+        res_p = app.assemble_box("propsheet", fpr, group="道具")
+        prtext = res_p["positive"]
+        assert "结构分解图" in prtext and "FRONT VIEW" in prtext
+        assert "神兵资产渲染精度" in prtext
+        # 资产板不套人物保底段（东方脸型/旧化描述会破坏崭新神兵质感）
+        assert "东方脸型" not in prtext
+        assert "剥落彩绘" not in prtext
+        atext = app.seg_asset.get("1.0", "end")
+        assert "【道具】" in atext
+        assert app._current_name() == "冰霜长剑"  # 最近组装板块的名称字段
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
         assert rs["kind"] == "scenesheet", rs["kind"]
@@ -2516,87 +3148,18 @@ def main():
         rs2 = de.extract("写实CG堂场景设计说明板，云海仙宫主殿，汉白玉长阶，"
                          "中轴对称，金色晨光体积光，多机位九宫格视角")
         assert rs2["kind"] == "scenesheet", rs2["kind"]
-        # 锁定模板：已选场景板 + 粘贴内景风格描述 → 不跳转，仍按场景板填表
-        app._on_drama_kind_picked()
-        assert app._drama_kind_key() == "scenesheet" and not app.auto_switch_kind.get()
-        root.clipboard_clear()
-        root.clipboard_append("写实的殿内大堂，梁柱雕窗，暖光，九宫格多机位场景设计说明板")
-        app.paste_extract_drama()
-        assert app._drama_kind_key() == "scenesheet", app._drama_kind_key()
-        assert "九宫格" in app.prompt.get("1.0", "end")
-        # 恢复自动切换模式供后续道具识别断言
-        app.auto_switch_kind.set(True)
-        # 剧集模板：粘贴识别端到端（道具描述 → 自动切 prop → 填表 → 组装）
-        root.clipboard_clear()
-        root.clipboard_append("火尖枪，赤黑细长枪身覆盖盘龙纹与灼热熔岩裂纹，"
-                              "三棱枪锋锐利修长，鎏金箍衔接暗红枪缨")
-        app.paste_extract_drama()
-        assert app._drama_kind_key() == "prop"
-        assert app.dfields["道具名"].get() == "火尖枪"
-        assert "四宫格" in app.prompt.get("1.0", "end")
-        # ⚡ 资产提取：短描述 → 自动切资产模板 + 扩写填表 + 组装（默认设定板）
-        root.clipboard_clear()
-        root.clipboard_append("一把冰霜长剑，剑身泛着幽蓝寒光，镶嵌冰晶宝石")
-        app.paste_extract_asset()
-        assert app.mode.get() == "drama"
-        assert app._drama_kind_key() == "propsheet", app._drama_kind_key()
-        ff = {k: w.get().strip() for k, w in app.dfields.items()}
-        assert ff["资产名"] == "冰霜长剑", ff
-        assert ff["资产类型"] == "长剑神兵", ff
-        assert "寒光凝霜" in ff["意境诗句"], ff
-        assert "结构分解图" in app.prompt.get("1.0", "end")
-        assert "FRONT VIEW" in app.prompt.get("1.0", "end")
-        assert "神兵资产渲染精度" in app.prompt.get("1.0", "end")
-        # 资产板不套人物保底段（东方脸型/旧化描述会破坏崭新神兵质感）
-        assert "东方脸型" not in app.prompt.get("1.0", "end")
-        assert "剥落彩绘" not in app.prompt.get("1.0", "end")
-        assert app.ratio.get() == "3:4", app.ratio.get()
-        # 资产提取：三视图板 / 单体渲染按版式词自动选板 + 名称剥离版式词
+        # 资产提取规则引擎（模块级）：三视图板 / 单体渲染按版式词自动选板
         assert ae.extract_asset("乾坤袋三视图展示板，含色卡")["template"] == "asset3view"
         assert ae.extract_asset("凤凰太刀单体渲染，纯黑背景")["template"] == "heroprop"
         rhero = ae.extract_asset("凤凰太刀单体渲染，青铜鎏金羽纹护手，玄蓝刃身，纯黑背景")
         assert rhero["fields"]["资产名"] == "凤凰太刀", rhero["fields"]
         assert rhero["fields"]["背景处理"] == "纯黑背景", rhero["fields"]
         assert "三视图展示板" not in rhero["fields"]["资产名"]
-        # ⚡ 资产提取：系统光幕 → 自动选光幕设定板 + 光幕文字/尺寸提取
-        # （先切回非资产模板，模拟「未手选资产模板」状态，此时按描述自动判定）
-        app.drama_kind.set(db.TPL["character"]["label"])
-        root.clipboard_clear()
-        root.clipboard_append("金色道纹玉简光幕：正面悬浮发光卷轴光幕，"
-                              "显示「功德+100，修为提升！」，鎏金道纹与"
-                              "八卦纹，金色流光粒子环绕")
-        app.paste_extract_asset()
-        assert app._drama_kind_key() == "syslight", app._drama_kind_key()
-        fs = {k: w.get().strip() for k, w in app.dfields.items()}
-        assert fs["资产名"] == "金色道纹玉简光幕", fs
-        assert fs["光幕文字"] == "功德+100，修为提升！", fs
-        assert "比例关系示意" in app.prompt.get("1.0", "end")
-        assert "全息光效资产渲染精度" in app.prompt.get("1.0", "end")
-        assert app.ratio.get() == "16:9", app.ratio.get()
-        # 已手动选定资产模板：提取沿用所选，不再自动跳回默认道具设定板
-        app.drama_kind.set(db.TPL["syslight"]["label"])
-        root.clipboard_clear()
-        root.clipboard_append("幽冥摄魂铃，青铜铃体，幽光环绕")  # 无版式词
-        app.paste_extract_asset()
-        assert app._drama_kind_key() == "syslight", app._drama_kind_key()
-        # 手选优先级高于描述版式词（选了单体渲染就不因「光幕」改判光幕板）
-        app.drama_kind.set(db.TPL["heroprop"]["label"])
-        root.clipboard_clear()
-        root.clipboard_append("金色道纹玉简光幕：正面悬浮发光卷轴光幕，"
-                              "鎏金道纹与八卦纹")
-        app.paste_extract_asset()
-        assert app._drama_kind_key() == "heroprop", app._drama_kind_key()
-        # 未选资产模板（默认人物设定）：恢复按描述自动判定
-        app.drama_kind.set(db.TPL["character"]["label"])
-        root.clipboard_clear()
-        root.clipboard_append("金色道纹玉简光幕：正面悬浮发光卷轴光幕")
-        app.paste_extract_asset()
-        assert app._drama_kind_key() == "syslight", app._drama_kind_key()
         # 品牌标题：无「豆包」字样，画坊名 + 版本号
         assert "豆包" not in app.root.title(), app.root.title()
         assert ("采蘑菇小女孩的画坊" in app.root.title()
                 and APP_VERSION in app.root.title()), app.root.title()
-        # 剧集模板：人物描述识别
+        # 剧集模板：人物描述识别（规则引擎模块级，保留回归）
         r = de.extract("白爷，昆仑谋士，182cm，清瘦修长，冷白面容轮廓锋利，"
                        "深静锐利眼神，墨色交领广袖长袍缀暗金古字")
         assert r["kind"] == "character" and r["fields"]["角色名"] == "白爷"
@@ -2608,57 +3171,56 @@ def main():
         assert r2["fields"]["角色名"] == "林七七", r2["fields"]
         assert r2["fields"]["性别"] == "女", r2["fields"]
         assert "18岁" in r2["fields"].get("身份标签", ""), r2["fields"].get("身份标签")
-        # 剧集模板：藏经阁主持场景（识别填表清空默认值 + 新字段分流）
-        root.clipboard_clear()
-        root.clipboard_append("首次登场：藏经阁主持，金丹巅峰，白面无须，"
-                              "一身洗得发白儒衫，一副和蔼可亲模样，目光温吞，"
-                              "实则伪装沉稳的凶手，本名陈墨，袖中可藏淬毒细针。")
-        app.paste_extract_drama()
-        assert app._drama_kind_key() == "character"
-        ff = {k: w.get().strip() for k, w in app.dfields.items()}
-        assert ff["角色名"] == "陈墨", ff
-        assert ff["身份标签"] == "藏经阁主持·金丹巅峰", ff["身份标签"]
-        assert "白面无须" in ff["面容肤色"], ff["面容肤色"]
-        assert "目光温吞" in ff["眼神气质"] or "和蔼" in ff["眼神气质"]
-        assert ff["服装类型"] == "洗得发白儒衫", ff["服装类型"]
-        assert "伪装" not in ff["服装类型"]
-        assert ff["主色"] == "白"
-        assert "淬毒细针" in ff["附加特征"], ff["附加特征"]
-        assert "首次登场" not in ff["服装结构描述"]
-        assert "昆仑谋士" not in ff["身份标签"]
-        app.assemble_drama()
-        assert "淬毒细针" in app.prompt.get("1.0", "end")
-        # 剧集模板：跟随左区风格库（完整风格定义块注入 + 内置真人风格段替换）
-        app.tag_var.set("真人")
+        # 人物板块字段合并：AI 只回了部分字段，未识别字段不残留旧值/占位符
+        app.box_fields["人物"] = {"角色名": "陈墨"}
+        res_cm = app.assemble_box("character", app.box_fields["人物"], group="人物")
+        assert "陈墨" in res_cm["positive"] and "淬毒细针" not in res_cm["positive"]
+        assert "【" not in res_cm["positive"]
+        # 剧集资产：选择风格只刷新①风格栏，不自动组装（识别结果只进③栏，
+        # 最终提示词只由「🔗 合并」按钮生成，杜绝自动窜进提示词）
+        app.big_var.set("真人")
+        app.small_var.set("全部")
         app.refresh_styles()
+        before_prompt = app.prompt.get("1.0", "end")
+        app.follow_style.set(True)
         app.style_list.selection_set(0)
         app.on_style_select()
         assert app.current_style is not None
-        # 选择风格即自动重新组装（提示词立即切换为所选风格，无需手动点组装）
-        assert app.prompt.get("1.0", "end").strip().startswith("风格定义【")
-        # 清除风格 → 自动组装回内置风格
+        # 提示词未被自动改动；①栏已写入所选风格定义
+        assert app.prompt.get("1.0", "end") == before_prompt
+        assert app.seg_style.get("1.0", "end").strip().startswith("风格定义【")
+        # 清除风格 → ①栏同步清空，提示词仍不受影响
         app.clear_style()
-        assert not app.prompt.get("1.0", "end").strip().startswith("风格定义【")
+        assert app.seg_style.get("1.0", "end").strip() == ""
+        assert app.prompt.get("1.0", "end") == before_prompt
         app.style_list.selection_clear(0, "end")
         app.style_list.selection_set(0)
         app.on_style_select()
         old_remark = app.current_style["remark"]
         app.follow_style.set(True)
-        app.assemble_drama()
+        app.assemble_box("character", fchar2, group="人物")
+        atext = app.seg_asset.get("1.0", "end")
+        # ③栏只含资产提示词（风格内容在①栏）；模板内置「画面风格/题材」段
+        # 已剔除（与风格定义撞车），也不再有「遵循风格定义」元指令行
+        assert not atext.startswith("风格定义【")
+        assert "完全遵循本提示词最前方" not in atext
+        assert "电影写实超高模真人CG" not in atext
+        assert "\n画面风格：" not in atext and "\n题材：" not in atext
+        # 人物设定图统一浅灰棚拍背景（不让位给风格场景）
+        assert "浅灰色纯色棚拍背景" in atext and "灰色渐变背景" not in atext
+        # 合并：① 风格块在前 + ③ 资产提示词 → 最终提示词
+        app.seg_merge()
         ptext = app.prompt.get("1.0", "end").strip()
         assert ptext.startswith("风格定义【") and old_remark in ptext
-        assert "完全遵循本提示词最前方" in ptext
-        assert "电影写实超高模真人CG" not in ptext
         assert app.current_style["name"].replace("【", "").replace("】", "") in ptext
-        # 人物设定图统一浅灰棚拍背景（不让位给风格场景）
-        assert "浅灰色纯色棚拍背景" in ptext and "灰色渐变背景" not in ptext
         # 切换其他风格重新组装 → 风格前缀完整替换（标记行含唯一风格名）
         if len(app._visible_styles) > 1:
             old_name = app.current_style["name"]
             app.style_list.selection_clear(0, "end")
             app.style_list.selection_set(1)
             app.on_style_select()
-            app.assemble_drama()
+            app.assemble_box("character", fchar2, group="人物")
+            app.seg_merge()
             ptext2 = app.prompt.get("1.0", "end").strip()
             new_name = app.current_style["name"].replace("【", "").replace("】", "")
             assert ptext2.startswith("风格定义【")
@@ -2677,24 +3239,20 @@ def main():
         fbg["背景环境"] = "晨光竹林，真实摄影景深虚化"
         rbg = db.assemble("character", fbg)
         assert "晨光竹林" in rbg["positive"] and "灰色渐变背景" not in rbg["positive"]
-        # 题材体系：默认东方神话；跟随风格且留空时自动跟随风格；显式填写优先
+        # 题材体系：「题材：」行已从组装结果剔除（防与风格定义撞车）；
+        # 题材仍由风格名自动推导，供场景世界观等内部引用
         rtheme = db.assemble("character", {k: v for k, _l, v in db.TPL["character"]["fields"]})
-        assert "题材：东方神话" in rtheme["positive"]
-        rtheme2 = db.assemble("character",
-                              {k: v for k, _l, v in db.TPL["character"]["fields"]},
-                              follow_style="任意风格")
-        assert "题材：东方神话" in rtheme2["positive"]  # 推导不出时回落默认
-        assert "遵循提示词最前方" not in rtheme2["positive"]
-        assert "题材：赛博科幻" in db.assemble(
-            "character", {k: v for k, _l, v in db.TPL["character"]["fields"]},
-            follow_style="【场景风格】赛博朋克雨夜都市风")["positive"]
-        assert "题材：东方水墨国风" in db.assemble(
-            "character", {k: v for k, _l, v in db.TPL["character"]["fields"]},
-            follow_style="【艺术风格】水墨国风")["positive"]
-        ftheme = {k: v for k, _l, v in db.TPL["character"]["fields"]}
-        ftheme["题材体系"] = "西方奇幻"
-        rtheme3 = db.assemble("character", ftheme, follow_style="任意风格")
-        assert "题材：西方奇幻" in rtheme3["positive"]
+        assert "\n题材：" not in ("\n" + rtheme["positive"])
+        assert "\n画面风格：" not in ("\n" + rtheme["positive"])
+        # 场景板同样剔除「画面风格/题材」行；题材仍由风格名自动推导（内部用）
+        rtheme2 = db.assemble("scenesheet",
+                              {k: v for k, _l, v in db.TPL["scenesheet"]["fields"]},
+                              follow_style="【场景风格】赛博朋克雨夜都市风")
+        assert "\n题材：" not in ("\n" + rtheme2["positive"])
+        assert "\n画面风格：" not in ("\n" + rtheme2["positive"])
+        assert db._theme_from_style("【场景风格】赛博朋克雨夜都市风") == "赛博科幻"
+        assert db._theme_from_style("【艺术风格】水墨国风") == "东方水墨国风"
+        assert db._theme_from_style("任意风格") == ""
         # 风格库已剥离角色绑定段（人物造型/服装与材质等），只留纯风格描述
         assert all("人物造型：" not in s["remark"] and "服装与材质：" not in s["remark"]
                    and "时代与造型：" not in s["remark"] and "场景与光效：" not in s["remark"]
@@ -2734,30 +3292,21 @@ def main():
         rprop2 = db.assemble("prop", {k: v for k, _l, v in db.TPL["prop"]["fields"]},
                              layout_key="pro_sheet")
         assert "三视图面部留白规则" not in rprop2["positive"] and rprop2["ratio"] == "16:9"
-        # GUI 下拉切换版式 → 自动重组 + 画幅联动
+        # GUI 下拉切换版式：剧集模式不自动组装，组装后生效（画幅联动）
         app.mode.set("drama"); app.switch_mode()
-        app.layout_char_cb.current(1)   # 与剧集下拉同步的索引走 _on_layout_change
-        app._on_layout_change(app.layout_char_cb)
+        app.layout_cb.current(1)
+        app._on_layout_change(app.layout_cb)
         assert app.layout_cb.current() == 1
-        assert "专业影视级角色资产设定板" in app.prompt.get("1.0", "end")
+        rl = app.assemble_box("character", fchar2, group="人物")
+        assert "专业影视级角色资产设定板" in rl["positive"]
         app.layout_cb.current(5)        # 竖版全息设定板（standard=0 + 5 版式）
         app._on_layout_change(app.layout_cb)
-        assert app.layout_char_cb.current() == 5
-        assert "9:16竖版" in app.prompt.get("1.0", "end")
-        assert app.ratio.get() == "9:16"
+        rl5 = app.assemble_box("character", fchar2, group="人物")
+        assert "9:16竖版" in rl5["positive"] and rl5["ratio"] == "9:16"
         app.layout_cb.current(0)
         app._on_layout_change(app.layout_cb)
-        assert app.ratio.get() == "16:9"
-        # 角色资产模式版式：段1整体替换为版式构图段
-        app.mode.set("char"); app.switch_mode()
-        app.layout_char_cb.current(1)
-        app._on_layout_change(app.layout_char_cb)
-        app.assemble_character()
-        assert "专业角色设定板" in app.prompt.get("1.0", "end") or "构图标签" in app.prompt.get("1.0", "end")
-        app.layout_char_cb.current(0)
-        app._on_layout_change(app.layout_char_cb)
-        app.assemble_character()
-        assert "左侧依次排列正面" in app.prompt.get("1.0", "end")  # 内置四视图布局恢复
+        rl0 = app.assemble_box("character", fchar2, group="人物")
+        assert rl0["ratio"] == "16:9"
         # 群像关系板：第十二套模板（多人同框关系资产）；资产提取四套已入库
         assert "relation" in db.TPL_ORDER and len(db.TPL_ORDER) == 13
         assert {"propsheet", "asset3view", "heroprop", "syslight"} <= set(db.TPL_ORDER)
@@ -2794,12 +3343,8 @@ def main():
         assert mf.get("站位描述") == "甲居中靠前，乙在甲右后方半步"
         assert "甲≈182cm" in mf.get("身高差锁", "")
         assert "角色A完整描述" in mf and "角色C完整描述" in mf
-        # 普通模式命名框
-        app.mode.set("normal")
-        app.switch_mode()
-        app.name_entry.delete(0, "end")
-        app.name_entry.insert(0, "李四")
-        assert app._current_name() == "李四"
+        # 普通生图命名框已取消：命名统一走板块「命名」框
+        assert not hasattr(app, "name_entry")
         # 一键清空：只清提示词文本，不动风格选择与勾选
         before_use, before_style = app.use_style.get(), app.current_style
         app.prompt.delete("1.0", "end")
@@ -2807,6 +3352,67 @@ def main():
         app.clear_prompt()
         assert app.prompt.get("1.0", "end").strip() == ""
         assert app.use_style.get() == before_use and app.current_style == before_style
+        # 题材体系字段已剔除：AI 提取范围不含该字段，
+        # 组装时由组装器内部自动取值（题材行仍有内容，不出现空占位符）
+        app.mode.set("drama")
+        app.switch_mode()
+        specs_char = app._collect_field_specs("character")
+        assert all(k != "题材体系" for k, _l, _d in specs_char)
+        assembled = db.assemble("character", {"角色名": "测试"})
+        # 「画面风格 / 题材」两行已整体剔除（画风交给①栏风格定义，防止撞车）
+        assert "【题材体系】" not in assembled["positive"]
+        assert "题材：" not in assembled["positive"], assembled["positive"][:300]
+        assert "画面风格：" not in assembled["positive"]
+        # 合成：①③按勾选顺序合并（板块描述不参与合并）
+        app.seg_style.delete("1.0", "end")
+        app.seg_style.insert("1.0", "AAA")
+        app.seg_asset.delete("1.0", "end")
+        app.seg_asset.insert("1.0", "BBB")
+        app.seg_merge()
+        assert app.prompt.get("1.0", "end").strip() == "AAA\n\nBBB", \
+            app.prompt.get("1.0", "end")
+        # 🤖 智能识别：AI 解析纯逻辑 + 板块字段回填组装（不联网）
+        assert ax._selftest()
+        app._apply_ai_fields({"资产名": "霜寒剑", "资产类型": "长剑神兵"},
+                             "", "", 0, "", "道具", "一把霜寒剑，剑身泛着幽蓝寒光")
+        assert app.box_fields["道具"]["资产名"] == "霜寒剑"
+        # 名称来自描述原文 → 自动写入「命名」框
+        assert app.box_widgets["道具"]["name"].get() == "霜寒剑"
+        assert "霜寒剑" in app.seg_asset.get("1.0", "end")
+        assert "【道具】" in app.seg_asset.get("1.0", "end")
+        assert app._current_name() == "霜寒剑"
+        # 识别 = 全新一轮：点击智能识别时自动清空上一轮产物（用户要求取消
+        # 分段勾选合并，改为点击识别即清空③栏等待新内容回填）
+        app.seg_asset.delete("1.0", "end")
+        app.seg_asset.insert("1.0", "【人物】\n上一轮旧内容")
+        app.box_fields["人物"] = {"角色名": "旧角色"}
+        app.box_outputs["人物"] = "旧组装结果"
+        app._reset_asset_output("场景")
+        assert app.seg_asset.get("1.0", "end").strip() == ""
+        assert not app.box_fields and not app.box_outputs
+        assert app.box_widgets["人物"]["name"].get() == ""
+        assert app._last_kind is None
+        # 名称铁律：AI 返回的名称不在描述原文中 → 记录编造警告（不崩溃）
+        app._apply_ai_fields({"资产名": "沈青霜", "资产类型": "长剑神兵"},
+                             "", "", 0, "", "道具", "一把林家古剑，寒光凛冽")
+        assert app.box_widgets["道具"]["name"].get() == "沈青霜"
+        # 命名框手改 + 回车重新组装 → 命名与③栏同步更新
+        app.box_widgets["道具"]["name"].delete(0, "end")
+        app.box_widgets["道具"]["name"].insert(0, "林七七之剑")
+        app._reassemble_box("道具")
+        assert app._current_name() == "林七七之剑"
+        assert "林七七之剑" in app.seg_asset.get("1.0", "end")
+        # 恢复：命名框改回识别值
+        app.box_widgets["道具"]["name"].delete(0, "end")
+        app.box_widgets["道具"]["name"].insert(0, "霜寒剑")
+        app._reassemble_box("道具")
+        assert app._current_name() == "霜寒剑"
+        assert not app._ai_busy_groups   # 各板块按钮互不干涉（按板块记录忙态）
+        # 清空全部：①③与板块缓存、命名框同步清空
+        app.seg_clear()
+        assert app.seg_asset.get("1.0", "end").strip() == ""
+        assert not app.box_fields and not app.box_outputs
+        assert app.box_widgets["道具"]["name"].get() == ""
         root.after(1500, root.destroy)
         root.mainloop()
         print("SELFTEST_OK")

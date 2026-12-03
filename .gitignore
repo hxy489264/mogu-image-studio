@@ -4,12 +4,16 @@ activation.json
 accounts.json
 accounts/
 profile/
+profile-ai/
 captures/
 
 # ===== 运行时数据 =====
 results/
 prompts.json
 characters.json
+ai_last_reply.txt
+gui_log.txt
+.venv-mac/
 
 # ===== 构建产物 =====
 dist/

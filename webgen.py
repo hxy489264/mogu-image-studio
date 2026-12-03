@@ -300,11 +300,117 @@ def ensure_chromium(timeout_s: int = 1800) -> tuple:
         return False, "浏览器安装失败：%s" % exc
 
 
+def _find_system_browser() -> str | None:
+    """探测系统已安装的 Chrome/Edge，返回 channel 名（"chrome"/"msedge"）。
+
+    Windows：查注册表（含 HKCU，覆盖用户级安装）+ 常见安装路径；
+    macOS：查 /Applications 与 ~/Applications 下的 .app 包。
+    找不到返回 None——此时 launch_browser 才会走 Playwright 内置 Chromium
+    下载。
+    """
+    import os
+    if sys.platform == "darwin":
+        apps = ("/Applications", os.path.expanduser("~/Applications"))
+        for base in apps:
+            chrome = Path(base) / "Google Chrome.app/Contents/MacOS/Google Chrome"
+            if chrome.exists():
+                return "chrome"
+        for base in apps:
+            edge = Path(base) / "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+            if edge.exists():
+                return "msedge"
+        return None
+    if sys.platform == "win32":
+        import winreg
+        for channel, keys in (
+            ("chrome", (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe",
+                        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe")),
+            ("msedge", (r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe",
+                        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\msedge.exe")),
+        ):
+            for key in keys:
+                for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                    try:
+                        with winreg.OpenKey(root, key) as k:
+                            val = winreg.QueryValueEx(k, "")[0]
+                            if val and Path(val).exists():
+                                return channel
+                    except OSError:
+                        continue
+        # 注册表查不到时兜底查常见路径（便携版/绿色版注册表可能缺失）
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            (pf + r"\Google\Chrome\Application\chrome.exe", "chrome"),
+            (pf86 + r"\Google\Chrome\Application\chrome.exe", "chrome"),
+            (local + r"\Google\Chrome\Application\chrome.exe", "chrome"),
+            (pf + r"\Microsoft\Edge\Application\msedge.exe", "msedge"),
+            (pf86 + r"\Microsoft\Edge\Application\msedge.exe", "msedge"),
+            (local + r"\Microsoft\Edge\Application\msedge.exe", "msedge"),
+        ]
+        for path, channel in candidates:
+            if path and Path(path).exists():
+                return channel
+    # 其他平台（Linux 等）：无 channel 探测，走内置 Chromium
+    return None
+
+
+def _kill_stale_profile_browsers(pf) -> int:
+    """清理占用指定 profile 目录的残留 Chromium 进程，返回杀掉的个数。
+
+    上一轮浏览器异常退出（崩溃/进程没随 playwright 关干净）时，profile
+    目录仍被锁着，下次 launch 会报「已在另一个浏览器会话中打开」。
+    只杀命令行里精确挂着该 user-data-dir 的进程——都是本工具自己开的
+    浏览器，不会误伤用户自己装的 Chrome/Edge。
+    """
+    marker = ("--user-data-dir=" + str(pf)).replace("'", "")
+    if sys.platform == "win32":
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                 "Where-Object { $_.CommandLine -like '*--user-data-dir=" +
+                 str(pf).replace("'", "") + "*' } | "
+                 "Select-Object -ExpandProperty ProcessId"],
+                capture_output=True, text=True, timeout=20)
+            pids = [l.strip() for l in (r.stdout or "").split()
+                    if l.strip().isdigit()]
+            kill_cmd = lambda pid: ["taskkill", "/F", "/PID", pid]
+        except Exception:
+            return 0
+    else:
+        # macOS/Linux：pgrep 按完整命令行匹配（-f），只认本 profile
+        try:
+            r = subprocess.run(["pgrep", "-f", marker],
+                               capture_output=True, text=True, timeout=20)
+            pids = [l.strip() for l in (r.stdout or "").split()
+                    if l.strip().isdigit() and l.strip() != str(os.getpid())]
+            kill_cmd = lambda pid: ["kill", "-9", pid]
+        except Exception:
+            return 0
+    killed = 0
+    for pid in pids:
+        try:
+            subprocess.run(kill_cmd(pid), capture_output=True, timeout=10)
+            killed += 1
+        except Exception:
+            pass
+    if killed:
+        time.sleep(1.2)
+    return killed
+
+
 def launch_browser(headless=False, import_cookies=True, profile=None):
     from playwright.sync_api import sync_playwright
-    # 内置 Chromium 缺失时自动安装（装不上也不阻塞：系统 Chrome/Edge 仍可用）
-    ok, note = ensure_chromium()
-    print("[browser] %s" % note, flush=True)
+    # 只有系统里既没有 Chrome 也没有 Edge 时，才需要 Playwright 内置
+    # Chromium（channel=None 兜底）。用户已装浏览器就绝不再提示下载。
+    has_system_browser = _find_system_browser()
+    if not has_system_browser:
+        ok, note = ensure_chromium()
+        print("[browser] %s" % note, flush=True)
+    else:
+        print("[browser] 检测到系统已安装浏览器，直接使用，无需下载", flush=True)
     pf = Path(profile) if profile else PROFILE
     pf.mkdir(parents=True, exist_ok=True)
     pw = sync_playwright().start()
@@ -317,20 +423,51 @@ def launch_browser(headless=False, import_cookies=True, profile=None):
             break
         port += 1
     last = None
-    for channel in ("chrome", "msedge", None):
-        try:
-            ctx = pw.chromium.launch_persistent_context(
-                str(pf), channel=channel, headless=headless,
-                viewport={"width": 1440, "height": 900}, locale="zh-CN",
-                ignore_default_args=["--enable-automation"],
-                args=["--disable-blink-features=AutomationControlled",
-                      "--no-first-run", "--no-default-browser-check",
-                      "--remote-debugging-port=%d" % port],
-            )
-            (pf / "driver-port.txt").write_text(str(port), encoding="utf-8")
-            return pw, ctx, channel
-        except Exception as exc:
-            last = exc
+    # 最多两轮：第一轮直接试；全失败（典型是残留进程占着 profile 目录）
+    # 就清理残留进程后再试一轮
+    for attempt in (0, 1):
+        for channel in ("chrome", "msedge", None):
+            try:
+                ctx = pw.chromium.launch_persistent_context(
+                    str(pf), channel=channel, headless=headless,
+                    viewport={"width": 1440, "height": 900}, locale="zh-CN",
+                    # --no-sandbox 是 Playwright 默认参数，会在窗口顶部
+                    # 挂「不受支持的命令行标记」警告条；Windows 本机环境
+                    # 不需要它，去掉后提示条消失
+                    ignore_default_args=["--enable-automation", "--no-sandbox"],
+                    args=["--disable-blink-features=AutomationControlled",
+                          "--no-first-run", "--no-default-browser-check",
+                          "--remote-debugging-port=%d" % port],
+                )
+                (pf / "driver-port.txt").write_text(str(port), encoding="utf-8")
+                return pw, ctx, channel
+            except Exception as exc:
+                last = exc
+        if attempt == 0:
+            # 该 profile 的 CDP 端口还活着 = 登录保活/其他会话正在用
+            # 这个浏览器。绝不能杀（会关掉用户登录着的窗口），
+            # 直接给出明确指引。
+            port_alive = False
+            try:
+                _p = int((pf / "driver-port.txt").read_text().strip())
+                import socket as _sk
+                with _sk.socket() as _s:
+                    port_alive = _s.connect_ex(("127.0.0.1", _p)) == 0
+            except Exception:
+                port_alive = False
+            if port_alive:
+                raise RuntimeError(
+                    "该账号的浏览器已被登录会话保活在用（端口 %d）。\n"
+                    "无需重新启动浏览器：直接点「智能识别」会自动接入"
+                    "这个在线窗口。" % _p)
+            killed = _kill_stale_profile_browsers(pf)
+            if killed:
+                print("[browser] 清理了 %d 个占用「%s」的残留浏览器进程，重试…"
+                      % (killed, pf), flush=True)
+    if last is not None and ("launch" in str(last).lower()):
+        raise RuntimeError(
+            "浏览器启动失败：%s 被其他浏览器会话占用且清理未生效，"
+            "请关闭所有本工具的浏览器窗口后重试。" % pf) from last
     raise last
 
 
@@ -339,16 +476,119 @@ def ensure_page(ctx):
     return page
 
 
+def goto_chat(page, timeout=60000, tries=3, log=None) -> bool:
+    """打开豆包聊天页，带重试与空白页自检。
+
+    豆包偶发导航被中断（net::ERR_ABORTED 等），失败后页面停在
+    about:blank——登录/识别/生图全部卡死在一个白页上。这里连续
+    重试导航，直到 URL 离开 about:blank 为止。
+    返回 True=页面已打开；False=重试后仍是空白页。
+    """
+    for i in range(max(1, tries)):
+        try:
+            page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=timeout)
+        except Exception as exc:
+            if log:
+                log("[warn] 打开聊天页（第 %d 次尝试）：%s"
+                    % (i + 1, str(exc)[:120]))
+        if not (page.url or "").startswith("about:"):
+            return True
+        page.wait_for_timeout(1800)
+    return False
+
+
 def logged_in(ctx) -> bool:
     names = {c["name"] for c in ctx.cookies("https://www.doubao.com")}
     return bool(names & {"sessionid", "sessionid_ss"})
+
+
+def page_login_state(page) -> dict:
+    """页面级登录检测：Cookie 存在不代表会话有效（可能已过期被服务端踢掉），
+    用 DOM 特征判断页面是否真的处于登录状态。
+
+    返回 {"logged_in": bool, "signals": [...]}，signals 记录命中的未登录特征，
+    方便日志与诊断。
+    """
+    js = """
+    () => {
+      const btns = Array.from(
+        document.querySelectorAll('button, a, div[role="button"]'))
+        .map(el => (el.innerText || '').trim())
+        .filter(s => s && s.length <= 10);
+      const loginBtn = btns.find(
+        s => s === '登录' || s.includes('扫码') || s.includes('登录/注册'));
+      const phoneInput = !!document.querySelector(
+        "input[type='tel'], input[placeholder*='手机号']");
+      return { loginBtn: loginBtn || null, phoneInput };
+    }"""
+    try:
+        r = page.evaluate(js)
+    except Exception:
+        return {"logged_in": True, "signals": []}  # 探测失败时不误判
+    signals = []
+    if r.get("loginBtn"):
+        signals.append("页面存在「%s」按钮" % r["loginBtn"])
+    if r.get("phoneInput"):
+        signals.append("页面存在手机号输入框")
+    return {"logged_in": not signals, "signals": signals}
+
+
+def ensure_page_login(ctx, page, account="", allow_import=True) -> bool:
+    """确保页面处于登录态；失效时的恢复策略由 allow_import 决定。
+
+    allow_import=True（生图等一次性场景）：Cookie 失效时自动重搬工作台
+    登录态并刷新一次。
+    allow_import=False（AI 常驻浏览器专用）：**绝不搬工作台 Cookie 覆盖
+    本 profile 已有的登录态**——工作台 Cookie 多为死会话，搬进来会把
+    扫码得来的有效登录态覆盖坏（此前「登录态始终不稳」的主因）。仅在
+    profile 里一条 doubao Cookie 都没有（从未登录过）时搬一次作为起点；
+    搬完仍不行就直接走扫码。
+
+    返回 True=已登录（含自动恢复）；False=彻底未登录（需人工扫码）。
+    """
+    # SPA 渲染慢：「登录」按钮可能要几秒才出现，单次检测会误判已登录。
+    # 轮询观察一段时间，期间一旦出现未登录信号即确定为未登录。
+    deadline = time.time() + 8
+    st = page_login_state(page)
+    while st["logged_in"] and time.time() < deadline:
+        page.wait_for_timeout(800)
+        st = page_login_state(page)
+    if st["logged_in"]:
+        return True
+    print("[AI] ⚠ Cookie 已失效（页面实际未登录：%s）" % "；".join(st["signals"]),
+          flush=True)
+    try:
+        has_local = bool(ctx.cookies("https://www.doubao.com"))
+    except Exception:
+        has_local = True  # 探测失败时保守处理：不覆盖
+    if allow_import or not has_local:
+        jar, note = load_workbench_cookies()
+        if jar:
+            print("[AI] 尝试自动恢复：重新搬运工作台 Cookie（%s，%d 条）…" % (note, len(jar)),
+                  flush=True)
+            try:
+                ctx.add_cookies(jar)
+                page.reload(wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(3500)
+            except Exception:
+                return False
+            if page_login_state(page)["logged_in"]:
+                print("[AI] ✓ 登录态已自动恢复，继续识别", flush=True)
+                return True
+    elif has_local:
+        print("[AI] 本 profile 已有登录 Cookie，不用死 Cookie 覆盖"
+              "（避免把扫码登录的会话冲掉）", flush=True)
+    print("[AI] 账号「%s」登录态已失效且无法自动恢复，请重新扫码登录" % (account or "默认"),
+          flush=True)
+    return False
 
 
 # ---------------- 命令：login ----------------
 
 def cmd_login(args):
     pf = account_dir(getattr(args, "account", None) or "")
-    pw, ctx, channel = launch_browser(headless=args.headless, profile=pf)
+    # 复用已在线的浏览器（识别/生图正在用的那个）；不在线才新开
+    pw, ctx, reused = acquire_browser(headless=args.headless, profile=pf)
     jar, note = load_workbench_cookies() if not args.fresh else (None, "使用全新登录")
     print("[cookie] %s" % note, flush=True)
     if jar:
@@ -359,24 +599,38 @@ def cmd_login(args):
             print("[cookie] 导入失败：%s" % exc, flush=True)
     page = ensure_page(ctx)
     try:
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_chat(page, log=print)
     except Exception as exc:
         print("[warn] 打开聊天页：%s" % exc, flush=True)
     page.wait_for_timeout(4000)
-    if logged_in(ctx):
-        print("[login] 已登录（Cookie 搬运成功）", flush=True)
+
+    def _page_logged_in() -> bool:
+        """页面级登录校验：轮询等 SPA 渲染，「登录」按钮出现即未登录。"""
+        deadline = time.time() + 8
+        st = page_login_state(page)
+        while st["logged_in"] and time.time() < deadline:
+            page.wait_for_timeout(800)
+            st = page_login_state(page)
+        return st["logged_in"]
+
+    if _page_logged_in():
+        print("[login] 已登录（登录态有效）", flush=True)
     else:
-        print("[login] 未检测到登录态，请在打开的浏览器中扫码登录（最长等 5 分钟）...", flush=True)
+        print("[login] 登录态无效/已过期，请在打开的浏览器中扫码登录（最长等 5 分钟）...",
+              flush=True)
         for _ in range(150):
             page.wait_for_timeout(2000)
-            if logged_in(ctx):
+            if logged_in(ctx) and _page_logged_in():
                 break
         else:
             print("[login] 超时未登录", flush=True)
-            ctx.close(); pw.stop(); sys.exit(2)
+            if not reused:
+                ctx.close()
+            pw.stop()
+            sys.exit(2)
         print("[login] 登录成功", flush=True)
     try:
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_chat(page, log=print)
         page.wait_for_timeout(3000)
         print("[login] 聊天页已加载：%s" % page.url, flush=True)
     except Exception as exc:
@@ -385,7 +639,52 @@ def cmd_login(args):
     if getattr(args, "account", None):
         register_account(args.account)
         print("[login] 账号「%s」已登记进账号池" % args.account, flush=True)
-    ctx.close(); pw.stop()
+    if reused:
+        # 复用的在线浏览器归原持有者管理，本进程只断开连接
+        pw.stop()
+        return
+    # 新开的浏览器保持在线：识别/生图通过 CDP 直接复用这个窗口，
+    # 不再关闭重开——用户关掉浏览器窗口时登录进程才结束。
+    print("[login] 浏览器保持在线——智能识别/生图将直接复用这个窗口；"
+          "关闭浏览器窗口即可结束本次登录。", flush=True)
+    # 保活循环必须抗瞬时异常：识别引擎会通过 CDP 并行操作同一个
+    # 窗口（导航/取回复），本进程持有的 page 对象可能抛一次瞬时
+    # 错误——绝不能因此退出进程把浏览器带走（之前"粘贴内容后浏览
+    # 器就关了"就是这个机制）。只有 CDP 端口确认死亡才退出。
+    try:
+        keep_port = int((pf / "driver-port.txt").read_text().strip())
+    except Exception:
+        keep_port = None
+    err_streak = 0
+    while True:
+        try:
+            if not ctx.pages:
+                time.sleep(1.5)
+                if not ctx.pages:   # 连续两次空 → 窗口真关了
+                    break
+            try:
+                page.wait_for_timeout(3000)
+            except Exception:
+                # page 可能被并行识别会话导航/替换：换最新页面继续
+                if ctx.pages:
+                    page = ctx.pages[-1]
+            err_streak = 0
+        except Exception:
+            err_streak += 1
+            time.sleep(1.5)
+            if err_streak >= 3 and keep_port:
+                try:
+                    import socket as _sk
+                    with _sk.socket() as _s:
+                        alive = _s.connect_ex(("127.0.0.1", keep_port)) == 0
+                except Exception:
+                    alive = False
+                if not alive:
+                    break   # 浏览器已死，保活结束
+    try:
+        pw.stop()
+    except Exception:
+        pass
 
 
 # ---------------- 命令：capture ----------------
@@ -477,7 +776,7 @@ def cmd_capture(args):
         attach_capture(ctx, writer)
         page = ensure_page(ctx)
         try:
-            page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+            goto_chat(page, log=print)
         except Exception as exc:
             print("[capture] 打开聊天页：%s" % exc, flush=True)
         print("[capture] 已开始抓包。请在浏览器里手动生成一张 Seedream 5.5 图片", flush=True)
@@ -825,14 +1124,16 @@ def cmd_generate(args):
     out_dir.mkdir(parents=True, exist_ok=True)
     account = getattr(args, "account", None) or "默认"
     pf = account_dir(args.account)
-    pw, ctx, channel = launch_browser(headless=args.headless, profile=pf)
+    # 单账号常驻浏览器：识别浏览器在线时直接 CDP 复用同一个浏览器
+    # （同一个登录态、零目录锁冲突）；不在线才新开
+    pw, ctx, reused = acquire_browser(headless=args.headless, profile=pf)
     try:
         if not logged_in(ctx):
             print("[generate] 账号「%s」未登录，请先执行 login --account %s" % (account, account), flush=True)
             print("ERROR_KIND: not_logged_in", flush=True)
             sys.exit(2)
         page = ensure_page(ctx)
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_chat(page, log=print)
         page.wait_for_timeout(3000)
         print("[generate] 账号=%s 模型=%s 比例=%s 变清晰=%s 透明=%s" %
               (account, args.model, args.ratio, "是" if args.enhance else "否",
@@ -877,29 +1178,47 @@ def cmd_generate(args):
         if args.enhance and not enh.get("ok"):
             sys.exit(5)
     finally:
-        ctx.close(); pw.stop()
+        # 复用在线浏览器时绝不能 close 整个 context（会把常驻浏览器关掉）
+        if not reused:
+            ctx.close()
+        pw.stop()
 
 
 def acquire_browser(headless=False, profile=None):
     """优先复用已运行的浏览器（capture/驱动模式），否则新开持久化实例。
 
     返回 (pw, ctx, reused)；reused=True 时不关闭 ctx，仅断开 CDP 连接。
+    接入在线浏览器最多重试 4 次——绝不能在登录保活窗口还活着时
+    轻易回落到 launch_browser（那会走"清残留进程"把登录窗口杀掉）。
     """
     pf = Path(profile) if profile else PROFILE
     port_file = pf / "driver-port.txt"
+    port = None
     if port_file.exists():
         try:
             port = int(port_file.read_text().strip())
-            import socket
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
-                pass
-            from playwright.sync_api import sync_playwright
-            pw = sync_playwright().start()
-            browser = pw.chromium.connect_over_cdp("http://127.0.0.1:%d" % port)
-            ctx = browser.contexts[0]
-            return pw, ctx, True
         except Exception:
-            pass
+            port = None
+    if port:
+        from playwright.sync_api import sync_playwright
+        for _ in range(4):
+            pw = None
+            try:
+                import socket
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    pass
+                pw = sync_playwright().start()
+                browser = pw.chromium.connect_over_cdp(
+                    "http://127.0.0.1:%d" % port)
+                ctx = browser.contexts[0]
+                return pw, ctx, True
+            except Exception:
+                try:
+                    if pw is not None:
+                        pw.stop()
+                except Exception:
+                    pass
+                time.sleep(1.5)
     pw, ctx, _channel = launch_browser(headless=headless, profile=pf)
     return pw, ctx, False
 
@@ -914,7 +1233,7 @@ def cmd_enhance(args):
             print("[enhance] 未登录，请先执行 login", flush=True)
             sys.exit(2)
         page = ensure_page(ctx)
-        page.goto(CHAT_URL, wait_until="domcontentloaded", timeout=60000)
+        goto_chat(page, log=print)
         page.wait_for_timeout(3000)
         print("[enhance] 会话=%s 画布=%s 源节点=%s" % (args.conversation, args.workspace, args.item), flush=True)
         result = page.evaluate(build_enhance_js(args.conversation, args.workspace, args.item))
@@ -936,13 +1255,565 @@ def cmd_enhance(args):
 
 def cmd_cookieinfo(args):
     pw, ctx, channel = launch_browser(headless=True, profile=account_dir(args.account))
-    ok = logged_in(ctx)
     names = sorted({c["name"] for c in ctx.cookies("https://www.doubao.com")})
-    print("[profile] 账号=%s 内核=%s 登录=%s" % (args.account or "默认",
-          channel or "bundled", ok), flush=True)
+    cookie_ok = logged_in(ctx)
+    # Cookie 存在≠会话有效：打开页面做 DOM 级登录校验（轮询等 SPA 渲染）
+    page_ok = False
+    if cookie_ok:
+        try:
+            page = ensure_page(ctx)
+            goto_chat(page, log=print)
+            deadline = time.time() + 8
+            st = page_login_state(page)
+            while st["logged_in"] and time.time() < deadline:
+                page.wait_for_timeout(800)
+                st = page_login_state(page)
+            page_ok = st["logged_in"]
+        except Exception:
+            page_ok = False
+    print("[profile] 账号=%s 内核=%s Cookie存在=%s 页面登录=%s" % (
+        args.account or "默认", channel or "bundled", cookie_ok, page_ok), flush=True)
     print("[profile] Cookie：%s" % ", ".join(names[:20]), flush=True)
+    if cookie_ok and not page_ok:
+        print("[profile] ⚠ Cookie 已被服务端作废，请用「重新登录」扫码恢复", flush=True)
     ctx.close(); pw.stop()
-    sys.exit(0 if ok else 2)
+    sys.exit(0 if page_ok else 2)
+
+
+# ---------------- 命令：aiextract（复用豆包登录态的智能体精准识别） ----------------
+
+# 聊天页输入框候选选择器（2026-12-03 对豆包线上 DOM 实测校准）：
+# 真实输入框 = [data-testid='chat_input'] 内的 div.tiptap.ProseMirror
+_INPUT_SELECTORS = [
+    "[data-testid='chat_input'] div[contenteditable='true']",
+    "div.tiptap.ProseMirror",
+    "div[contenteditable='true'][data-testid*='input']",
+    "div[contenteditable='true']",
+    "textarea[placeholder*='发消息']",
+    "textarea[placeholder*='输入']",
+    "textarea",
+]
+
+# 助手回复消息候选选择器（2026-12-03 对豆包线上 DOM 实测校准）：
+#   用户消息 = [data-testid='send_message']
+#   助手回复 = [data-testid='receive_message']，正文在其内部
+#   [data-testid='message_text_content']；receive_message 同层还混有
+#   「猜你想问」建议气泡和「下载豆包电脑版」横幅，必须取内层正文。
+_ASSISTANT_SELECTORS = [
+    "[data-testid='receive_message'] [data-testid='message_text_content']",
+    "[data-testid='receive_message']",
+    "[data-testid='message_text_content']",
+    "[class*='message_text_content']",
+    "[class*='markdown']",
+]
+
+# 回复尾部的推广横幅文字，抓到后截掉
+_DOWNLOAD_MARK = "下载豆包电脑版"
+
+
+def _read_chat_text(page) -> str:
+    """读取聊天页当前全部可见文本（兜底用；再做精确回复抓取）。"""
+    try:
+        return page.evaluate("() => (document.body && document.body.innerText) || ''")
+    except Exception:
+        return ""
+
+
+def _grab_last_reply(page):
+    """抓取最后一条助手回复文本。返回 (text, 文本长度)。"""
+    js = """
+    (sels) => {
+      for (const sel of sels) {
+        const nodes = Array.from(document.querySelectorAll(sel));
+        if (!nodes.length) continue;
+        // 从后往前取有实质内容的节点
+        for (let i = nodes.length - 1; i >= 0; i--) {
+          const t = (nodes[i].innerText || nodes[i].textContent || '').trim();
+          if (t.length >= 4) return t;
+        }
+      }
+      return '';
+    }
+    """
+    try:
+        t = page.evaluate(js, _ASSISTANT_SELECTORS)
+    except Exception:
+        t = ""
+    if t:
+        i = t.find(_DOWNLOAD_MARK)
+        if i >= 0:
+            t = t[:i].strip()
+    return t
+
+
+def _click_login_entry(page):
+    """点击页面上的「登录」入口，弹出二维码登录层。"""
+    js = """
+    () => {
+      const els = Array.from(document.querySelectorAll(
+        'button, a, div[role="button"]'));
+      for (const el of els) {
+        const s = (el.innerText || '').trim();
+        if (s === '登录' || s === '登录/注册') { el.click(); return true; }
+      }
+      return false;
+    }"""
+    try:
+        return bool(page.evaluate(js))
+    except Exception:
+        return False
+
+
+def _borrow_copy_os_crypt(src_pf: Path, dst_pf: Path) -> bool:
+    """把源 profile 的 Cookie 加密密钥（Local State os_crypt）并入目标。
+
+    Chromium 的 Cookies 数据库用 profile 各自的 AES 密钥加密，密钥本身
+    由本机用户 DPAPI 包裹——同机同用户下，把密钥连同 Cookies 一起搬，
+    目标 profile 即可解密使用（同工具同 Chromium 版本）。
+    """
+    src = src_pf / "Local State"
+    dst = dst_pf / "Local State"
+    try:
+        sdata = json.loads(src.read_text(encoding="utf-8"))
+        osc = sdata.get("os_crypt")
+        if not osc:
+            return False
+        data = json.loads(dst.read_text(encoding="utf-8")) if dst.exists() else {}
+        if "os_crypt" in data:   # 备份目标原密钥，失败可回滚
+            (dst.parent / "Local State.bak-oscrypt").write_text(
+                json.dumps(data), encoding="utf-8")
+        data["os_crypt"] = osc
+        dst.write_text(json.dumps(data), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def borrow_login(dst_pf: Path, log=None):
+    """目标 profile 未登录时：把本机最近活跃 profile 的豆包登录态借过来。
+
+    背景：登录态散落在多个 profile（共用账号/独立 AI profile/账号池各
+    账号），账号选择一变就可能打开"没登录过"的目录 → 每次都要扫码。
+    本函数按 Cookies 文件修改时间从新到旧扫描，把最近活跃的会话搬进
+    目标 profile；目标浏览器必须已关闭（Cookies 数据库未被占用）。
+    借来的会话由页面级登录检测把关——死会话骗不过验证。
+
+    返回来源描述（成功）或 ""（无可借/失败）。
+    """
+    def _log(s):
+        if log:
+            log(s)
+    cands, seen = [], {dst_pf.resolve()}
+    for p in ([PROFILE, PROFILE.parent / "profile-ai"] +
+              sorted(ACCOUNTS_DIR.glob("*"))):
+        try:
+            rp = p.resolve()
+        except Exception:
+            continue
+        if not p.is_dir() or rp in seen:
+            continue
+        seen.add(rp)
+        for rel in ("Default/Network/Cookies", "Default/Cookies"):
+            f = p / rel
+            if f.exists():
+                cands.append((f.stat().st_mtime, p, f))
+                break
+    cands.sort(reverse=True)   # 最近活跃的会话最可能还活着
+    if not cands:
+        _log("[AI] 本机没有其他可借用的 profile 登录态")
+        return ""
+    now = time.time()
+    for mtime, src_pf, src_cookies in cands[:2]:
+        lbl = src_pf.name or str(src_pf)
+        age_h = max(0, int((now - mtime) / 3600))
+        _log("[AI] 尝试借用 profile「%s」的登录态（最近活跃约 %d 小时前）…"
+             % (lbl, age_h))
+        try:
+            rel = src_cookies.relative_to(src_pf)
+            dst_cookies = dst_pf / rel
+            dst_cookies.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_cookies, dst_cookies)
+            for ext in ("-journal", "-wal"):
+                j = src_cookies.with_name(src_cookies.name + ext)
+                dj = dst_cookies.with_name(dst_cookies.name + ext)
+                if j.exists():
+                    shutil.copy2(j, dj)
+                elif dj.exists():
+                    dj.unlink()   # 源没有 journal 时目标残留会导致库损坏
+            if not _borrow_copy_os_crypt(src_pf, dst_pf):
+                _log("[AI] 加密密钥复制失败，跳过该来源")
+                continue
+            _log("[AI] ✓ 已把「%s」的登录态搬入当前 profile，重新验证…" % lbl)
+            return "%s（约 %d 小时前活跃）" % (lbl, age_h)
+        except Exception as exc:
+            _log("[AI] 借用失败：%s" % str(exc)[:120])
+            continue
+    return ""
+
+
+def import_login(ctx, account="", log=None) -> bool:
+    """把画布（工作台）登录态导入给定 AI 浏览器上下文并页面级复核。
+
+    仅应在「页面已确认未登录」之后调用：此时本地 Cookie 已是死会话，
+    导入不会覆盖任何有效登录态（安全）。导入后轮询验证，只有页面真的
+    处于登录态才返回 True——死 Cookie 导入进来也不会误报成功。
+    """
+    def _log(s):
+        if log:
+            log(s)
+    page = ensure_page(ctx)
+    goto_chat(page, log=_log)
+    page.wait_for_timeout(2000)
+    if page_login_state(page)["logged_in"]:
+        return True
+    jar, note = load_workbench_cookies()
+    if not jar:
+        _log("[AI] 画布（工作台）没有可导入的登录态（%s）" % note)
+        return False
+    _log("[AI] 正在导入画布登录态（%s，%d 条 Cookie）并页面级验证…" % (
+        note, len(jar)))
+    try:
+        ctx.add_cookies(jar)
+        page.reload(wait_until="domcontentloaded", timeout=60000)
+    except Exception as exc:
+        _log("[AI] 导入失败：%s" % str(exc)[:120])
+        return False
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        page.wait_for_timeout(1000)
+        if page_login_state(page)["logged_in"]:
+            return True
+    _log("[AI] 导入的画布 Cookie 未通过页面级验证（会话可能已被服务端作废）")
+    return False
+
+
+def wait_login_scan(ctx, seconds=300, log=None):
+    """在已打开的浏览器里引导扫码登录：自动点「登录」弹出二维码，轮询等待。
+
+    返回 True=登录成功；False=超时。适用于常驻浏览器场景（登录一次长期复用）。
+    """
+    def _log(s):
+        if log:
+            log(s)
+    page = ensure_page(ctx)
+    goto_chat(page, log=_log)
+    page.wait_for_timeout(2500)
+    if _click_login_entry(page):
+        _log("[AI] 已点开登录入口，请在浏览器窗口里扫码登录豆包账号…")
+    deadline = time.time() + seconds
+    n = 0
+    while time.time() < deadline:
+        page.wait_for_timeout(2000)
+        n += 1
+        st = page_login_state(page)
+        if st["logged_in"]:
+            _log("[AI] ✓ 扫码登录成功，登录态已保存在该账号的浏览器数据目录（下次自动复用）")
+            return True
+        # 登录层可能被手动关掉：每 10 秒补点一次登录入口
+        if n % 5 == 0 and st["signals"]:
+            _click_login_entry(page)
+    return False
+
+
+def force_relogin_scan(ctx, seconds=300, log=None):
+    """清掉豆包 Cookie 后引导重新扫码。
+
+    针对「会话半死」场景：页面看着已登录（DOM 检测通过），但服务端
+    会话已作废——发送指令静默失败（回车发不出去）。这种状态骗过了
+    wait_login_scan 的已登录短路，必须先清 Cookie 让登录墙出现。
+    """
+    try:
+        ctx.clear_cookies()
+    except Exception:
+        pass
+    return wait_login_scan(ctx, seconds=seconds, log=log)
+
+
+# 豆包人机验证（反自动化风控）弹层特征文本：出现即需要人工点选图片
+_CAPTCHA_MARKS = ("请选择所有符合上文描述的图片", "拖拽到这里", "拖拽到下方")
+
+
+def page_captcha(page) -> bool:
+    """检测豆包人机验证弹层是否出现（点选图片+拖拽+提交）。"""
+    try:
+        body = page.evaluate("document.body ? document.body.innerText : ''")
+    except Exception:
+        return False
+    return any(m in (body or "") for m in _CAPTCHA_MARKS)
+
+
+def wait_captcha_clear(page, seconds=180, log=None):
+    """等待用户在可见浏览器窗口完成豆包人机验证。
+
+    返回 True=弹层消失（验证通过）；False=超时未完成。
+    """
+    def _log(s):
+        if log:
+            log(s)
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        page.wait_for_timeout(2000)
+        if not page_captcha(page):
+            _log("[AI] ✓ 人机验证已通过，继续识别")
+            return True
+    _log("[AI] ⚠ 等待人机验证超时（%d 秒未完成）" % seconds)
+    return False
+
+
+def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
+                   account="", log=None, headless=False):
+    """在给定浏览器上下文里执行一次豆包智能识别（常驻浏览器复用入口）。
+
+    返回 (parsed_fields, last_text, err_kind)。
+    err_kind: "" 成功 / not_logged_in / no_input / login_recovered /
+              empty_fields / parse_empty / captcha（人机验证未完成）
+    specs: [(key,label,default),...] 或 None
+    headless: 调用方浏览器是否无窗口——无窗口下验证弹层无法操作，
+              检测到验证立即返回 captcha（由调用方切出可见窗口重试）；
+              可见窗口下检测到验证就地等待用户完成点选。
+    """
+    import ai_extract as ax
+
+    def _log(s):
+        if log:
+            log(s)
+
+    page = ensure_page(ctx)
+    # 导航失败（网络慢/超时）不算致命：页面可能已在豆包域内，继续走
+    # 登录检测；浏览器已死等异常才会向上抛（由常驻线程捕获并重试）
+    goto_chat(page, log=_log)
+    page.wait_for_timeout(2500)
+    # Cookie 存在≠会话有效：页面级校验。AI 常驻浏览器禁止搬工作台 Cookie
+    # 覆盖已有登录态（扫码得来的会话被死 Cookie 冲掉是失效主因）
+    if not ensure_page_login(ctx, page, account, allow_import=False):
+        return {}, "", "not_logged_in"
+    # 上一轮触发的人机验证可能还残留在页面上，发送前先处理
+    if page_captcha(page):
+        _log("[AI] ⚠ 检测到豆包人机验证弹层（点选图片+拖拽+提交）")
+        if headless:
+            return {}, "", "captcha"
+        if not wait_captcha_clear(page, log=_log):
+            return {}, "", "captcha"
+    # 定位输入框
+    box = None
+    sel = ""
+    for sel in _INPUT_SELECTORS:
+        try:
+            loc = page.locator(sel).last
+            if loc.count() and loc.is_visible():
+                box = loc
+                break
+        except Exception:
+            continue
+    if box is None:
+        _log("[AI] 未找到聊天输入框（豆包界面可能改版）")
+        return {}, "", "no_input"
+    _log("[AI] 账号=%s 输入框=%s 正在发送提取指令…" % (account or "默认", sel))
+
+    # 发送前页面文本快照：轮询时只把「新增部分」当回复，避免把历史
+    # 消息 / 自己发的指令误当模型回复解析
+    before_text = _read_chat_text(page)
+
+    # 用剪贴板粘贴（contenteditable 下比 fill 稳），再回车发送
+    try:
+        ctx.grant_permissions(["clipboard-read", "clipboard-write"])
+        page.evaluate("(t) => navigator.clipboard.writeText(t)", prompt)
+        box.click()
+        page.keyboard.press("Control+V")
+    except Exception:
+        # 剪贴板不可用时退回 fill/type
+        try:
+            box.fill(prompt)
+        except Exception:
+            box.click()
+            page.keyboard.type(prompt, delay=2)
+    page.wait_for_timeout(600)
+
+    def _input_text() -> str:
+        try:
+            return page.evaluate(
+                """(sel) => {
+                    const els = document.querySelectorAll(sel);
+                    const e = els[els.length - 1];
+                    if (!e) return '';
+                    if (e.tagName === 'TEXTAREA') return e.value || '';
+                    return (e.innerText || '').trim();
+                }""", sel) or ""
+        except Exception:
+            return ""
+
+    # 回车发送；发送确认的唯一可靠判据：聊天消息流里是否真的出现了
+    # 本条指令（输入框残留不可作判据——豆包发送成功后输入框可能保留
+    # 文本，之前拿残留当"没发出去"导致清空重发、同一指令连发好几条）
+    p_head = re.sub(r"\s+", "", prompt)[:40]
+
+    def _full_no_input() -> str:
+        """全页文本，剔除输入框内容（避免残留被误当已发送/回复）。"""
+        full = _read_chat_text(page)
+        it = _input_text()
+        if it and len(it) > 10 and it in full:
+            full = full.replace(it, " ")
+        return full
+
+    def _sent_confirmed() -> bool:
+        """指令前 40 字（去空白）已出现在聊天消息流（输入框除外）→ 已发送。"""
+        if not p_head:
+            return False
+        norm = re.sub(r"\s+", "", _full_no_input())
+        return p_head in norm
+
+    def _click_send() -> None:
+        try:
+            page.locator(
+                "button[type='submit'], [class*='send' i], "
+                "[aria-label*='发送']").last.click(timeout=2000)
+        except Exception:
+            pass
+        try:
+            box.click()
+            page.keyboard.press("Enter")
+        except Exception:
+            pass
+
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(1500)
+    sent = _sent_confirmed()
+    for _try in range(3):
+        if sent:
+            break
+        _click_send()
+        page.wait_for_timeout(1500)
+        sent = _sent_confirmed()
+    if not sent:
+        # 补发仍无消息出现 → 清空输入框重新粘贴发送一次
+        _log("[AI] ⚠ 指令疑似未发送（聊天里没出现指令）→ 清空后重发一次…")
+        try:
+            box.click()
+            page.keyboard.press("Control+A")
+            page.keyboard.press("Delete")
+            page.evaluate("(t) => navigator.clipboard.writeText(t)", prompt)
+            box.click()
+            page.keyboard.press("Control+V")
+            page.wait_for_timeout(600)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(1800)
+        except Exception:
+            pass
+        sent = _sent_confirmed()
+        if not sent:
+            _click_send()
+            page.wait_for_timeout(1800)
+            sent = _sent_confirmed()
+    if not sent:
+        _log("[AI] ✗ 指令多次尝试仍未出现在聊天消息流中")
+        return {}, "", "send_failed"
+
+    # 轮询抓回复：只解析发送后的新增文本；「停止生成」按钮在 → 还在流式输出
+    deadline = time.time() + max(30, int(timeout or 120))
+    last_text, parsed = "", {}
+    stable_rounds = 0
+    while time.time() < deadline:
+        page.wait_for_timeout(2000)
+        # 豆包风控人机验证：发送指令后才弹出。后台模式看不见 → 立即返回
+        # 由调用方切出可见窗口；可见窗口就地等待用户完成点选。
+        if page_captcha(page):
+            if headless:
+                _log("[AI] ⚠ 豆包弹出人机验证（后台模式无法操作）")
+                return {}, last_text, "captcha"
+            _log("[AI] ⚠ 豆包弹出人机验证：请在浏览器窗口点选符合描述的图片，"
+                 "拖到下方后点「提交」…")
+            if not wait_captcha_clear(page, log=_log):
+                return {}, last_text, "captcha"
+            deadline = time.time() + max(30, int(timeout or 120))  # 验证后重新计时
+        reply = _grab_last_reply(page)
+        if not reply or len(reply) < 10 or reply[:60] in before_text:
+            # 选择器没抓到 / 抓到的是发送前就存在的旧内容 → 用全页增量
+            # （_full_no_input 已剔除输入框残留，指令原文不会被误当回复）
+            full = _full_no_input()
+            if before_text and full.startswith(before_text):
+                reply = full[len(before_text):]
+            else:
+                reply = full[-4000:]
+        # 指令回显守卫：抓到的文本以指令正文开头（前 40 字去空白后相同）
+        # = 输入框残留或自己刚发的消息，不是模型回复 → 本轮跳过继续等
+        r_head = re.sub(r"\s+", "", reply or "")[:len(p_head)]
+        if p_head and r_head == p_head:
+            continue
+        last_text = reply
+        got = ax.parse_reply(reply, specs)
+        if got and len(got) >= max(1, int(min_fields or 2)):
+            parsed = got
+            break
+        # 「停止生成」按钮仍在 → 模型还在输出，继续等（不算稳定）
+        generating = False
+        try:
+            generating = page.locator(
+                "[class*='stop' i], [aria-label*='停止']").count() > 0
+        except Exception:
+            pass
+        if not generating:
+            stable_rounds += 1
+            # 回复停止增长且连续 3 轮解析不出 → 提前收尾
+            if stable_rounds >= 3 and len(reply) > 10:
+                break
+        else:
+            stable_rounds = 0
+    if not parsed:
+        # 最后再解析一次全量兜底
+        parsed = ax.parse_reply(last_text, specs)
+    _log("[AI] 回复原文（前240字）：%s" % last_text[:240].replace("\n", " "))
+    if not parsed:
+        # 迟到复核：登录墙可能在发送后才完全显现，先看页面真实登录态
+        if not page_login_state(page)["logged_in"]:
+            if ensure_page_login(ctx, page, account, allow_import=False):
+                _log("[AI] 登录态已自动恢复，请再点一次「智能识别」")
+                return {}, last_text, "login_recovered"
+            _log("[AI] 页面未登录，指令没有发送出去")
+            return {}, last_text, "not_logged_in"
+        if ax.is_empty_skeleton(last_text):
+            # 字段齐全但值全空：页面未登录/描述未送达的典型症状
+            _log("[AI] 豆包返回了全空字段模板（未登录或描述未送达）")
+            return {}, last_text, "empty_fields"
+        # 完整原文落盘，方便把文件发给开发者定位豆包回复格式
+        try:
+            dump = ROOT / "ai_last_reply.txt"
+            dump.write_text(last_text, encoding="utf-8")
+            _log("[AI] 完整回复原文已保存：%s" % dump)
+        except Exception:
+            pass
+        _log("[AI] 未能从回复中解析出字段")
+        return {}, last_text, "parse_empty"
+    return parsed, last_text, ""
+
+
+def cmd_aiextract(args):
+    """CLI 入口：launch → run_ai_extract → 协议输出 → 退出码。"""
+    account = getattr(args, "account", None) or ""
+    pf = account_dir(account)
+    pw, ctx, channel = launch_browser(headless=args.headless, profile=pf)
+    try:
+        specs = None
+        if args.fields:
+            try:
+                specs = json.loads(args.fields)
+                specs = [(x[0], x[1], x[2] if len(x) > 2 else "") for x in specs]
+            except Exception:
+                specs = None
+        parsed, last_text, err = run_ai_extract(
+            ctx, args.prompt, specs, timeout=int(args.timeout or 120),
+            min_fields=int(args.min_fields or 2), account=account)
+        code_map = {"": 0, "not_logged_in": 2, "no_input": 3,
+                    "parse_empty": 4, "empty_fields": 5, "login_recovered": 6,
+                    "captcha": 7, "send_failed": 8}
+        if not err:
+            print("AI_TEXT: " + json.dumps(last_text[:2000], ensure_ascii=False),
+                  flush=True)
+            print("AI_FIELD_JSON: " + json.dumps(parsed, ensure_ascii=False),
+                  flush=True)
+        print("ERROR_KIND: %s" % (err or "none"), flush=True)
+        sys.exit(code_map.get(err, 1))
+    finally:
+        ctx.close(); pw.stop()
 
 
 # ---------------- CDP 驱动命令 ----------------
@@ -1059,12 +1930,35 @@ def main():
     ev = sub.add_parser("eval", help="在页面执行 JS")
     ev.add_argument("--js", required=True)
 
+    ai = sub.add_parser("aiextract", help="复用豆包登录态的智能体精准识别（免费）")
+    ai.add_argument("--prompt", required=True, help="发给豆包的结构化提取指令")
+    ai.add_argument("--fields", default=None, help="字段 spec 的 JSON（供解析映射）")
+    ai.add_argument("--min-fields", default="2", help="至少解析出几个字段才算成功")
+    ai.add_argument("--timeout", default="90", help="等待回复最长秒数")
+    ai.add_argument("--account", default=None, help="账号名（默认账号留空）")
+    ai.add_argument("--headless", action="store_true", help="后台静默运行")
+
     args = parser.parse_args()
     if args.command == "generate" and args.resolution and args.resolution.lower() in ("none", "default", "-", ""):
         args.resolution = None
-    {"login": cmd_login, "capture": cmd_capture, "cookieinfo": cmd_cookieinfo,
-     "generate": cmd_generate, "enhance": cmd_enhance, "snap": cmd_snap,
-     "click": cmd_click, "type": cmd_type, "key": cmd_key, "eval": cmd_eval}[args.command](args)
+    try:
+        {"login": cmd_login, "capture": cmd_capture, "cookieinfo": cmd_cookieinfo,
+         "generate": cmd_generate, "enhance": cmd_enhance, "snap": cmd_snap,
+         "click": cmd_click, "type": cmd_type, "key": cmd_key, "eval": cmd_eval,
+         "aiextract": cmd_aiextract}[args.command](args)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        # 启动类异常不再裸崩：GUI 日志只显示一堆英文 traceback 没法看，
+        # 转成一行可读错误 + 统一退出码，方便上层判断失败原因
+        lines = [l for l in str(exc).strip().splitlines() if l.strip()]
+        print("[错误] 执行 %s 失败：%s" % (
+            args.command, (lines[-1] if lines else str(exc))[:300]), flush=True)
+        if "占用" in str(exc) or "another" in str(exc).lower():
+            print("ERROR_KIND: browser_locked", flush=True)
+        else:
+            print("ERROR_KIND: launch_failed", flush=True)
+        sys.exit(3)
 
 
 if __name__ == "__main__":
