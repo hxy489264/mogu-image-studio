@@ -1699,9 +1699,15 @@ class App:
                 pass
         if self.mode.get() == "drama":
             self.status.configure(
-                text="展板版式已切换为「%s」，点「② 组装模板提示词」后生效"
-                     "（画幅随组装更新）" % self._layout_cb_text(),
+                text="展板版式已切换为「%s」，人物板块已按新版式重新组装，"
+                     "点「🔗 合并 → 提示词」生效" % self._layout_cb_text(),
                 foreground="#0a7d32")
+            # 「② 组装模板提示词」按钮已移除，切版式必须就地重组，
+            # 否则合并后提示词不会跟随版式（用户实测反馈）。
+            if getattr(self, "box_fields", None) and \
+                    "人物" in self.box_fields and \
+                    "人物" in getattr(self, "box_widgets", {}):
+                self._reassemble_box("人物")
         self._auto_reassemble()
 
     def _show_preview(self, style):
@@ -1793,10 +1799,16 @@ class App:
         return "道具"
 
     def _on_box_tpl_change(self, group):
-        """板块内切换模板：联动展板版式等可用性。"""
+        """板块内切换模板：联动展板版式可用性；该板块已组装过（有缓存
+        字段）时立即用新模板重新组装③栏，避免「合并后提示词不跟随模板」。
+        最终提示词仍需点「🔗 合并 → 提示词」刷新。"""
         self._update_group_states()
         self.log_write("[板块] 「%s」模板已切换为「%s」\n" % (
             group, self.box_widgets[group]["tpl"].get()))
+        if group in self.box_fields:
+            self._reassemble_box(group)
+        else:
+            self.log_write("[提示] 该板块尚未组装/识别，切换模板即生效\n")
 
     def _update_group_states(self):
         """按人物板块当前模板更新展板版式可用性（版式仅人物模板可用）。"""
@@ -3141,6 +3153,21 @@ def main():
         atext = app.seg_asset.get("1.0", "end")
         assert "【道具】" in atext
         assert app._current_name() == "冰霜长剑"  # 最近组装板块的名称字段
+        # 用户实测回归：板块切模板/人物切展板版式后必须就地重组，
+        # 否则「合并后提示词不跟随模板/版式」
+        app.box_widgets["场景"]["tpl"].set(db.TPL["interior"]["label"])
+        app._on_box_tpl_change("场景")
+        itext = app.box_outputs.get("场景", "")
+        assert itext and itext != res_sc["positive"]  # 新模板文本已就位
+        assert "张三" not in itext  # 不窜板块
+        app.box_widgets["人物"]["tpl"].set(db.TPL["character"]["label"])
+        app.layout_cb_index.set(len(ltm.choices()[0]) - 1)  # 末位版式
+        app._on_layout_change()
+        ctext2 = app.box_outputs.get("人物", "")
+        assert ctext2 and ctext2 != res_c["positive"]  # 版式生效，文本有变
+        # 恢复标准展板，避免影响后续依赖标准版式文案的断言
+        app.layout_cb_index.set(0)
+        app._on_layout_change()
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
         assert rs["kind"] == "scenesheet", rs["kind"]
