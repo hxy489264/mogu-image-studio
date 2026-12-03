@@ -3,11 +3,13 @@
 #   1) GitHub 仓库页面 → Actions → Build macOS App → Run workflow（手动）
 #   2) 推送 v* 标签（如 git tag v1.0.1 && git push --tags）自动触发
 # 产物：Actions 运行页底部 Artifacts 下载 zip（内含 .app）：
-#   生图工坊-macOS-Intel.zip          Intel 芯片；Apple Silicon 可经 Rosetta 2 运行
-#   生图工坊-macOS-AppleSilicon.zip   M 系列芯片原生
-# 说明：PyInstaller 不支持交叉打包，必须由 macOS runner 构建；
-#       未做 Apple 公证签名，客户首次打开右键 .app → 打开即可；
-#       客户机已装 Chrome/Edge 则直接复用，否则首次自动下载 Chromium（仅一次）。
+#   生图工坊-macOS.zip   Apple Silicon（M 系列芯片）原生
+# 说明：
+#   - PyInstaller 不支持交叉打包，必须由 macOS runner 构建
+#   - GitHub 已退役 macos-13（Intel）与 macos-14 镜像，只能用 macos-latest
+#     （当前 = macos-15，Apple Silicon arm64），故不再提供 Intel 版
+#   - 未做 Apple 公证签名，客户首次打开右键 .app → 打开即可
+#   - 客户机已装 Chrome/Edge 则直接复用，否则首次自动下载 Chromium（仅一次）
 # 构建命令统一在 build_mac.sh，避免两处漂移。
 
 name: Build macOS App
@@ -20,14 +22,7 @@ on:
 
 jobs:
   build-mac:
-    strategy:
-      matrix:
-        include:
-          - os: macos-13            # Intel 构建机
-            name: Intel
-          - os: macos-14            # Apple Silicon 构建机
-            name: AppleSilicon
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - name: 检出代码
@@ -41,15 +36,9 @@ jobs:
       - name: 一键构建（build_mac.sh）
         run: bash build_mac.sh
 
-      - name: 重命名产物（区分芯片架构）
-        run: |
-          cd dist
-          mv "生图工坊-macOS.zip" "生图工坊-macOS-${{ matrix.name }}.zip"
-          ls -lh
-
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: 生图工坊-macOS-${{ matrix.name }}
-          path: dist/生图工坊-macOS-${{ matrix.name }}.zip
+          name: 生图工坊-macOS
+          path: dist/生图工坊-macOS.zip
           retention-days: 30
