@@ -1432,6 +1432,9 @@ class App:
             btn = ttk.Button(grow, text="🤖 智能识别", style="Accent.TButton",
                              command=lambda g=gname: self.ai_smart_extract(g))
             btn.pack(side="left")
+            clr = ttk.Button(grow, text="🗑 清除", width=7,
+                             command=lambda g=gname: self.clear_box(g))
+            clr.pack(side="left", padx=(6, 0))
             stat = ttk.Label(grow, text="", style="Panel.Soft.TLabel")
             stat.pack(side="left", padx=(8, 0))
             txt = tk.Text(gbox, height=3, font=(_UI_FONT, 9), wrap="word",
@@ -1452,7 +1455,7 @@ class App:
                 side="left", padx=(8, 0))
             name_e.bind("<Return>", lambda _e, g=gname: self._reassemble_box(g))
             name_e.bind("<FocusOut>", lambda _e, g=gname: self._reassemble_box(g))
-            self.box_widgets[gname] = {"tpl": tpl_cb, "btn": btn,
+            self.box_widgets[gname] = {"tpl": tpl_cb, "btn": btn, "clr": clr,
                                        "stat": stat, "src": txt, "name": name_e}
             tpl_cb.bind("<<ComboboxSelected>>",
                         lambda _e, g=gname: self._on_box_tpl_change(g))
@@ -1878,6 +1881,23 @@ class App:
         self.log_write("[命名] 「%s」板块已按命名「%s」重新组装，"
                        "请点「🔗 合并 → 提示词」更新最终提示词\n" % (
                            group, wname.get().strip() or "未命名"))
+
+    def clear_box(self, group):
+        """🗑 独立清除某板块：描述框、命名、识别字段与③栏分段一并清空，
+        方便直接粘贴下一条内容；不影响其他板块与最终提示词。"""
+        w = self.box_widgets.get(group)
+        if w is None:
+            return
+        w["src"].delete("1.0", "end")
+        w["name"].delete(0, "end")
+        w["stat"].configure(text="")
+        self.box_fields.pop(group, None)
+        self.box_outputs.pop(group, None)
+        if self._last_kind and self._group_of_kind(self._last_kind) == group:
+            self._last_kind = None
+        self._render_seg_asset()
+        self.log_write("[清除] 「%s」板块已清空（描述/命名/识别结果），"
+                       "可粘贴下一条内容；其他板块不受影响\n" % group)
 
     def _render_seg_asset(self):
         """把各板块组装结果按【板块】分段渲染进③栏（空板块跳过）。"""
@@ -3168,6 +3188,13 @@ def main():
         # 恢复标准展板，避免影响后续依赖标准版式文案的断言
         app.layout_cb_index.set(0)
         app._on_layout_change()
+        # 清除按钮：独立清空单板块（描述/命名/字段/③栏分段），其他板块不动
+        app.clear_box("场景")
+        assert "场景" not in app.box_outputs and "场景" not in app.box_fields
+        satext = app.seg_asset.get("1.0", "end")
+        assert "【场景】" not in satext and "【人物】" in satext
+        assert app.box_widgets["场景"]["src"].get("1.0", "end").strip() == ""
+        assert app.box_widgets["场景"]["name"].get() == ""
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
         assert rs["kind"] == "scenesheet", rs["kind"]

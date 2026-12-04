@@ -1320,13 +1320,30 @@ def _read_chat_text(page) -> str:
 
 
 def _grab_last_reply(page):
-    """抓取最后一条助手回复文本。返回 (text, 文本长度)。"""
+    """抓取最后一条助手回复文本。返回 (text, 文本长度)。
+
+    豆包流式输出会把长回复拆成多个 message_text_content 段落节点，
+    只取最后一个节点会抓到尾部片段（JSON 缺右括号、解析必败）——
+    所以优先取最后一条 receive_message 内**全部**正文节点拼接。
+    """
     js = """
     (sels) => {
+      // 1) 最后一条 receive_message：把其中所有正文节点按序拼接
+      const recv = document.querySelectorAll("[data-testid='receive_message']");
+      if (recv.length) {
+        const last = recv[recv.length - 1];
+        const parts = Array.from(
+          last.querySelectorAll("[data-testid='message_text_content']"))
+          .map(n => (n.innerText || n.textContent || '').trim())
+          .filter(t => t);
+        if (parts.length) return parts.join('\\n');
+        const t = (last.innerText || '').trim();
+        if (t.length >= 4) return t;
+      }
+      // 2) 兜底：其余选择器从后往前取有实质内容的节点
       for (const sel of sels) {
         const nodes = Array.from(document.querySelectorAll(sel));
         if (!nodes.length) continue;
-        // 从后往前取有实质内容的节点
         for (let i = nodes.length - 1; i >= 0; i--) {
           const t = (nodes[i].innerText || nodes[i].textContent || '').trim();
           if (t.length >= 4) return t;
@@ -1712,6 +1729,7 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
     deadline = time.time() + max(30, int(timeout or 120))
     last_text, parsed = "", {}
     stable_rounds = 0
+    prev_len = 0
     while time.time() < deadline:
         page.wait_for_timeout(2000)
         # 豆包风控人机验证：发送指令后才弹出。后台模式看不见 → 立即返回
@@ -1751,13 +1769,21 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
                 "[class*='stop' i], [aria-label*='停止']").count() > 0
         except Exception:
             pass
+        # JSON 未闭合（{ 多于 }）或本轮回复仍在增长 = 流式输出没结束。
+        # 停止按钮检测偶尔失效，若此时按「连续稳定」收尾，长回复会被
+        # 截断解析失败（实测场景识别连续 parse_empty 的元凶）。
+        incomplete = (reply or "").count("{") > (reply or "").count("}")
         if not generating:
-            stable_rounds += 1
-            # 回复停止增长且连续 3 轮解析不出 → 提前收尾
-            if stable_rounds >= 3 and len(reply) > 10:
-                break
+            if incomplete or len(reply) != prev_len:
+                stable_rounds = 0        # 内容仍在演化 → 继续等
+            else:
+                stable_rounds += 1
+                # 回复停止增长且连续 5 轮解析不出 → 提前收尾
+                if stable_rounds >= 5 and len(reply) > 10:
+                    break
         else:
             stable_rounds = 0
+        prev_len = len(reply)
     if not parsed:
         # 最后再解析一次全量兜底
         parsed = ax.parse_reply(last_text, specs)
