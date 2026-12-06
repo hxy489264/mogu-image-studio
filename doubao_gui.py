@@ -1088,35 +1088,103 @@ class AdminPanel(tk.Toplevel):
 # ---------------- 生图引擎设置 ----------------
 
 # 引擎配置存 config.json；Key 用与密令相同的混淆存储（防肩窥，非加密）
+# 每个引擎一套独立键（eng_<engine>_*），互不覆盖——用户实测 Agnes 与自定义
+# 共用 agnes_* 时会互相冲掉配置。豆包无 API 配置，仅 agnes/custom 有。
 ENGINE_LABELS = [("doubao", "豆包画布 · Seedream（扫码登录，免费额度）"),
-                 ("agnes", "Agnes AI API（Key 计费，免登录）")]
+                 ("agnes", "Agnes AI API（Key 计费，免登录）"),
+                 ("custom", "自定义模型（OpenAI 兼容 API，填任意接口）")]
 AGNES_SIZE_TIERS = ["1K", "2K", "3K", "4K"]
+# 走 Agnes 同一套 OpenAI 兼容 /images/generations 协议的引擎
+API_ENGINES = ("agnes", "custom")
+ENGINE_KEYS = ("doubao", "agnes", "custom")
+# 各 API 引擎的「自动完善」默认值：用户只填 Key 即可，地址/模型/档位自动带出
+ENGINE_DEFAULTS = {
+    "agnes": {"base_url": "https://apihub.agnes-ai.com/v1",
+              "model": "agnes-image-2.1-flash", "size": "2K"},
+    "custom": {"base_url": "https://api.openai.com/v1",
+               "model": "gpt-image-1", "size": "2K"},
+}
 
 
-def load_engine_cfg() -> dict:
-    """读取引擎配置（config.json 的 engine/agnes_* 键），缺省回落豆包。"""
+def _engine_key(engine: str, field: str) -> str:
+    """独立配置键名：eng_<engine>_<field>。"""
+    return "eng_%s_%s" % (engine, field)
+
+
+def normalize_api_base(url: str) -> str:
+    """自动完善 API 地址：去掉末尾的 /images/generations 等端点后缀。
+
+    工具会自己补 /images/generations，用户填完整端点时精简成 /v1，
+    避免配置存着冗余路径（拼两次会 404）。
+    """
+    u = (url or "").strip().rstrip("/")
+    for suffix in ("/images/generations", "/images/edits", "/images"):
+        if u.endswith(suffix):
+            u = u[:-len(suffix)].rstrip("/")
+            break
+    return u
+
+
+def load_engine_cfg(engine: str = None) -> dict:
+    """读取某引擎配置；engine=None 读当前选中引擎，缺省回落豆包。
+
+    独立键优先；没有独立键时，agnes/custom 迁移旧版 agnes_* 键（向后兼容
+    升级用户——旧版两引擎共用一套键，无法区分本意，故两者都继承旧值），
+    其余用 ENGINE_DEFAULTS 自动完善。
+    """
     cfg = load_config()
-    engine = str(cfg.get("engine") or "doubao").strip().lower()
-    if engine not in ("doubao", "agnes"):
+    if engine is None:
+        engine = str(cfg.get("engine") or "doubao").strip().lower()
+    engine = str(engine or "doubao").strip().lower()
+    if engine not in ENGINE_KEYS:
         engine = "doubao"
+    defaults = ENGINE_DEFAULTS.get(engine, {})
+    # 旧版 agnes_* 键迁移：agnes/custom 的独立键里「没有任何实质内容」时，
+    # 若旧 agnes_* 有值则继承（旧版两引擎共用一套键，无法判断本意，都继承）。
+    # 注意：不能只判断「eng_* 键是否存在」——键存在但值为空（如默认占位）时
+    # 仍应迁移，否则升级用户打开设置看到的是空框，自己填过的东西像丢了。
+    _own = lambda f: str(cfg.get(_engine_key(engine, f)) or "").strip()
+    _old = lambda f: str(cfg.get("agnes_" + f) or "").strip()
+    legacy = (engine in API_ENGINES
+              and not any(_own(f) for f in ("api_key", "base_url", "model"))
+              and any(_old(f) for f in ("api_key", "base_url", "model")))
+
+    def _get(field, default=""):
+        v = str(_own(field) or "")
+        if not v and legacy:
+            v = _old(field)
+        if not v.strip():
+            v = default
+        return v
+
     return {
         "engine": engine,
-        "api_key": _passcode_decode(cfg.get("agnes_api_key") or ""),
-        "base_url": str(cfg.get("agnes_base_url") or "").strip()
-                    or "https://apihub.agnes-ai.com/v1",
-        "model": str(cfg.get("agnes_model") or "").strip()
-                 or "agnes-image-2.1-flash",
-        "size": str(cfg.get("agnes_size") or "2K").strip().upper(),
+        "api_key": _passcode_decode(str(_get("api_key", "") or "")),
+        "base_url": normalize_api_base(str(_get("base_url", defaults.get("base_url", "")) or ""))
+                    or defaults.get("base_url", ""),
+        "model": str(_get("model", defaults.get("model", "")) or "").strip()
+                 or defaults.get("model", ""),
+        "size": str(((_old("size") if legacy and _old("size") else "")
+                     or _get("size", defaults.get("size", "2K"))) or "2K").strip().upper(),
     }
 
 
-def save_engine_cfg(ec: dict):
+def save_engine_cfg(ec: dict, set_current: bool = True):
+    """把某引擎配置写到它自己的独立键，不动其他引擎。
+
+    set_current=False 时只写配置键、不改全局 engine 选中项（供弹窗切换
+    引擎时暂存用，避免把「当前引擎」偷偷改成刚切走的那个）。
+    """
     cfg = load_config()
-    cfg["engine"] = ec.get("engine") or "doubao"
-    cfg["agnes_api_key"] = _passcode_encode(ec.get("api_key") or "")
-    cfg["agnes_base_url"] = (ec.get("base_url") or "").strip()
-    cfg["agnes_model"] = (ec.get("model") or "").strip()
-    cfg["agnes_size"] = (ec.get("size") or "2K").strip().upper()
+    engine = str(ec.get("engine") or "doubao").strip().lower()
+    if engine not in ENGINE_KEYS:
+        engine = "doubao"
+    if set_current:
+        cfg["engine"] = engine
+    cfg[_engine_key(engine, "api_key")] = _passcode_encode(ec.get("api_key") or "")
+    cfg[_engine_key(engine, "base_url")] = (ec.get("base_url") or "").strip()
+    cfg[_engine_key(engine, "model")] = (ec.get("model") or "").strip()
+    cfg[_engine_key(engine, "size")] = (ec.get("size") or "2K").strip().upper()
     save_config(cfg)
 
 
@@ -1130,7 +1198,15 @@ class EngineSettingsDialog(tk.Toplevel):
         self.transient(master)
         self.grab_set()
         self._on_saved = on_saved
-        ec = load_engine_cfg()
+        # 三引擎配置各存一份到内存：下拉切换时暂存当前、载入目标，互不覆盖。
+        # 保存时只把当前引擎写盘（其他引擎此前已各自保存过）。
+        self._engine_cache = {k: load_engine_cfg(k) for k in ENGINE_KEYS}
+        _cur = load_engine_cfg()["engine"]
+        ec = self._engine_cache[_cur]
+        # 记录「当前输入框显示的是哪个引擎」—— ComboboxSelected 触发时下拉
+        # 已切到新引擎，必须用这个旧值去暂存/写盘，否则会把旧内容存进新引擎
+        # 槽、覆盖掉新引擎自己的配置（表现为「切到 Agnes 后三个框全空」）。
+        self._shown_engine = _cur
         self.configure(bg="#f6efdf")
         box = tk.Frame(self, bg="#f6efdf", padx=18, pady=14)
         box.pack(fill="both", expand=True)
@@ -1142,29 +1218,38 @@ class EngineSettingsDialog(tk.Toplevel):
         _label("生图引擎")
         self.engine_cb = ttk.Combobox(
             box, values=[lbl for _k, lbl in ENGINE_LABELS],
-            state="readonly", width=44, font=(_UI_FONT, 9))
+            state="readonly", width=46, font=(_UI_FONT, 9))
         self.engine_cb.current(next(
             (i for i, (k, _l) in enumerate(ENGINE_LABELS) if k == ec["engine"]), 0))
         self.engine_cb.pack(fill="x")
+        self.engine_cb.bind("<<ComboboxSelected>>",
+                             lambda _e: self._on_engine_changed())
 
-        tk.Label(box, text="—— Agnes AI API（platform.agnes-ai.com 注册获取 Key，"
-                           "邮箱即可不绑卡）——", font=(_UI_FONT, 8),
-                 fg="#8a7a62", bg="#f6efdf", wraplength=380,
-                 justify="left").pack(anchor="w", pady=(12, 0))
+        # —— 引擎说明区：随所选引擎切换文案（Agnes / 自定义 各自不同）——
+        self._hint_api = tk.Label(
+            box, font=(_UI_FONT, 8), fg="#8a7a62", bg="#f6efdf",
+            wraplength=400, justify="left")
+        self._hint_api.pack(anchor="w", pady=(12, 0))
+        self._hint_url = tk.Label(
+            box, text="", font=(_UI_FONT, 8), fg="#8a7a62", bg="#f6efdf",
+            wraplength=400, justify="left")
+        self._hint_url.pack(anchor="w")
+        self._refresh_engine_hint()
+
         _label("API Key")
-        self.key_e = tk.Entry(box, show="*", width=44, font=(_UI_FONT, 10),
+        self.key_e = tk.Entry(box, show="*", width=46, font=(_UI_FONT, 10),
                               relief="flat", bg="#fffef9", fg="#55432e",
                               highlightthickness=1, highlightbackground="#dccbaa")
         self.key_e.insert(0, ec["api_key"])
         self.key_e.pack(fill="x", ipady=4)
-        _label("API 地址（国际站默认，中国站改为 https://api.agnes-ai.cn/v1）")
-        self.url_e = tk.Entry(box, width=44, font=(_UI_FONT, 10),
+        _label("API 地址")
+        self.url_e = tk.Entry(box, width=46, font=(_UI_FONT, 10),
                               relief="flat", bg="#fffef9", fg="#55432e",
                               highlightthickness=1, highlightbackground="#dccbaa")
         self.url_e.insert(0, ec["base_url"])
         self.url_e.pack(fill="x", ipady=4)
         _label("模型 ID")
-        self.model_e = tk.Entry(box, width=44, font=(_UI_FONT, 10),
+        self.model_e = tk.Entry(box, width=46, font=(_UI_FONT, 10),
                                 relief="flat", bg="#fffef9", fg="#55432e",
                                 highlightthickness=1, highlightbackground="#dccbaa")
         self.model_e.insert(0, ec["model"])
@@ -1176,7 +1261,7 @@ class EngineSettingsDialog(tk.Toplevel):
         self.size_cb.pack(anchor="w")
 
         self.msg = tk.Label(box, text="", font=(_UI_FONT, 9), fg="#c9524f",
-                            bg="#f6efdf", anchor="w", wraplength=380)
+                            bg="#f6efdf", anchor="w", wraplength=400)
         self.msg.pack(fill="x", pady=(10, 0))
         row = tk.Frame(box, bg="#f6efdf")
         row.pack(fill="x", pady=(14, 0))
@@ -1190,16 +1275,101 @@ class EngineSettingsDialog(tk.Toplevel):
                   font=(_UI_FONT, 10), padx=14, pady=5).pack(side="left", padx=(8, 0))
         self.bind("<Escape>", lambda _e: self.destroy())
 
+    def _selected_engine(self) -> str:
+        return ENGINE_LABELS[self.engine_cb.current()][0]
+
+    def _stash_current(self, engine=None):
+        """把当前输入框内容暂存到「指定引擎」的内存槽。
+
+        engine=None 时暂存到当前下拉选中项；切换引擎时必须显式传「切换前
+        的引擎」，因为 ComboboxSelected 触发时下拉已变成目标引擎，此时用
+        _selected_engine() 会把旧输入框内容错存进目标引擎、覆盖其配置。
+        """
+        eng = engine or self._selected_engine()
+        self._engine_cache[eng] = {
+            "engine": eng,
+            "api_key": self.key_e.get().strip(),
+            "base_url": normalize_api_base(self.url_e.get()),
+            "model": self.model_e.get().strip(),
+            "size": self.size_cb.get(),
+        }
+
+    def _load_engine_fields(self, ec):
+        """把某引擎的配置载入输入框。"""
+        self.key_e.delete(0, "end")
+        self.key_e.insert(0, ec.get("api_key") or "")
+        self.url_e.delete(0, "end")
+        self.url_e.insert(0, ec.get("base_url") or "")
+        self.model_e.delete(0, "end")
+        self.model_e.insert(0, ec.get("model") or "")
+        self.size_cb.set(ec.get("size") if ec.get("size") in AGNES_SIZE_TIERS else "2K")
+
+    def _on_engine_changed(self):
+        """切换生图引擎：暂存「切换前引擎」的输入并写盘 → 载入目标引擎配置。
+
+        切走即写盘：即使用户不点「保存」直接关窗，刚编辑过的引擎配置也
+        不会丢（三个引擎各自独立落键）。
+
+        关键：ComboboxSelected 事件触发时下拉 current() 已是「新引擎」，
+        必须用 _shown_engine（切换前显示的引擎）去 stash/写盘；用
+        _selected_engine() 会把旧输入框内容错存进新引擎并覆盖，导致切到
+        Agnes/custom 时三个框全空。
+        """
+        prev = self._shown_engine
+        self._stash_current(prev)                       # 旧内容存回旧引擎槽
+        save_engine_cfg(self._engine_cache[prev], set_current=False)
+        eng = self._selected_engine()                   # 目标引擎
+        self._shown_engine = eng
+        self._load_engine_fields(self._engine_cache[eng])
+        self.msg.configure(text="")
+        self._refresh_engine_hint()
+
+    def _refresh_engine_hint(self):
+        """按当前引擎刷新「API 地址 / API 区块」两处说明文案。"""
+        eng = self._selected_engine()
+        if eng == "custom":
+            self._hint_api.configure(text=(
+                "—— 自定义模型：填任意「OpenAI 兼容」图像接口的地址、Key 与模型 ID，"
+                "工具会走 /images/generations 协议直连（无需豆包/浏览器）。"
+                "地址/模型/档位已自动带默认值，改 Key 即可用——"))
+            self._hint_url.configure(text=(
+                "地址填到 /v1 即可（工具自动补 /images/generations，填了完整端点"
+                "会自动去掉）。例：https://api.openai.com/v1、"
+                "https://dashscope.aliyuncs.com/compatible-mode/v1"
+                "（模型 ID 如 qwen-image、gpt-image-1）"))
+        elif eng == "agnes":
+            self._hint_api.configure(text=(
+                "—— Agnes AI API（platform.agnes-ai.com 注册获取 Key，邮箱即可不绑卡）——"))
+            self._hint_url.configure(text=(
+                "国际站默认，中国站改为 https://api.agnes-ai.cn/v1"
+                "（填到 /v1 即可，不要带 /images/generations）"))
+        else:
+            self._hint_api.configure(text=(
+                "—— 豆包画布 · Seedream：扫码登录免费额度，无需填 Key/地址/模型 ——"))
+            self._hint_url.configure(text="")
+
     def _save(self):
-        engine = ENGINE_LABELS[self.engine_cb.current()][0]
-        ec = {"engine": engine, "api_key": self.key_e.get().strip(),
-              "base_url": self.url_e.get().strip(), "model": self.model_e.get().strip(),
-              "size": self.size_cb.get()}
-        if engine == "agnes" and not ec["api_key"]:
-            self.msg.configure(text="选择 Agnes 引擎必须填写 API Key"
-                                    "（platform.agnes-ai.com 注册获取）")
+        engine = self._selected_engine()
+        self._stash_current(self._shown_engine)   # 当前输入落回它实际显示的引擎槽
+        ec = dict(self._engine_cache[engine])
+        # 自定义模型必须三件齐全（地址/Key/模型名），Agnes 只强校验 Key
+        if engine in API_ENGINES and not ec["api_key"]:
+            self.msg.configure(
+                text="所选引擎必须填写 API Key"
+                    + ("（自定义接口请在上方填好 地址 + Key + 模型 ID）"
+                       if engine == "custom"
+                       else "（platform.agnes-ai.com 注册获取）"))
             return
-        save_engine_cfg(ec)
+        if engine == "custom" and not ec["base_url"]:
+            self.msg.configure(text="自定义模型必须填写 API 地址（OpenAI 兼容接口）")
+            return
+        if engine == "custom" and not ec["model"]:
+            self.msg.configure(text="自定义模型必须填写模型 ID")
+            return
+        # 三个引擎各自写自己的独立键——在弹窗里切过并编辑的引擎都不丢
+        for k in ENGINE_KEYS:
+            save_engine_cfg(self._engine_cache[k], set_current=False)
+        save_engine_cfg(ec, set_current=True)   # 最后把选中引擎校正为当前
         self.destroy()
         if self._on_saved:
             self._on_saved(engine)
@@ -1241,15 +1411,18 @@ class App:
             pass
         self.q = queue.Queue()
         self._ai_busy_groups = set()   # 正在识别的板块（各板块按钮互不干涉）
+        self._ai_busy_ts = {}          # group -> 进入 busy 的时间戳（僵尸自愈用）
         self._ai_cancel_set = set()    # 用户请求取消识别的板块
         self._ai_last_job = {}         # group -> 最近一次识别任务参数（「🔄 重取」复用）
+        self._ai_busy_stale = 300      # busy 超过 5 分钟视为僵尸（识别正常 10~40s）
         self._gen_proc = None          # 当前生图子进程（⏹ 取消用）
         self._cancel_gen = False       # 用户请求取消生图
         self._last_gen = None          # (会话ID, 画布ID, 命名) 最近一次生成（🔄 重新获取用）
         # AI 常驻识别线程：playwright 对象绑定创建线程，所有 AI 浏览器操作
         # 都在 _ai_loop 里执行；浏览器常驻，每个对话账号只开一次、登录一次
         self._ai_q = queue.Queue()
-        threading.Thread(target=self._ai_loop, daemon=True).start()
+        self._ai_thread = threading.Thread(target=self._ai_loop, daemon=True)
+        self._ai_thread.start()
         self.running = False
         self.files = []
         self.styles = load_styles()
@@ -1528,6 +1701,14 @@ class App:
         self.layout_cb.pack(side="left", padx=(2, 0))
         self.layout_cb.bind("<<ComboboxSelected>>",
                             lambda _e: self._on_layout_change(self.layout_cb))
+        # 版式锁定：勾选后下拉不可改、识别/切模板都不重置，值持久化。
+        # 用户实测：给第一个角色选了「特写三视图板」，识别第二个角色后
+        # 版式被改动、出了另一种展板结构——锁定后固定用选定版式。
+        self.layout_lock = tk.BooleanVar(value=False)
+        self.layout_lock_cb = ttk.Checkbutton(
+            krow, text="🔒 锁定版式", style="Panel.TCheckbutton",
+            variable=self.layout_lock, command=self._on_layout_lock_change)
+        self.layout_lock_cb.pack(side="left", padx=(6, 0))
         self.drama_layout_label = ttk.Label(krow, text="", style="Panel.Soft.TLabel")
         self.drama_layout_label.pack(side="left", padx=(4, 0))
         self._soft("描述粘进板块 → 点该板块「🤖 智能识别」→ 自动写入③栏 → 点「🔗 合并」→ 生图。",
@@ -1608,8 +1789,12 @@ class App:
         # 手动会话登录：打开工具后点一下，弹浏览器扫码，登录态长期复用
         ttk.Button(airow, text="🔑 会话登录", width=11,
                    command=self.session_login).pack(side="left")
+        # 恢复网页对话：旧浏览器卡死/识别卡住时用——强关旧窗口+清 CDP 端口，
+        # 全新开一个干净窗口重新扫码（不复用坏窗口）。
+        ttk.Button(airow, text="🔄 恢复网页", width=11,
+                   command=self.reset_web_session).pack(side="left", padx=(6, 0))
         self._soft("登录一次长期复用：识别与生图共用同一个在线浏览器，"
-                   "额度用完重新登录即可",
+                   "额度用完/网页卡死分别点「会话登录」「恢复网页」",
                    airow, panel=True).pack(side="left", padx=(10, 0))
 
         # 🧩 合成区：① 风格提示词 ＋ ③ 资产提示词（各板块识别结果自动分段写入）
@@ -1644,9 +1829,20 @@ class App:
                    command=self.seg_merge).pack(side="left")
         ttk.Button(mrow, text="清空全部", style="Soft.TButton",
                    command=self.seg_clear).pack(side="right")
+        # 按模板默认值直接组装（不依赖网页智能识别）：点按钮即把该板块
+        # 当前模板的成品提示词写进③栏，最后仍点「🔗 合并 → 提示词」统合并。
+        # 智能识别不可用时，这是完全本地的出图捷径。
+        drow = ttk.Frame(segbox, style="Panel.TFrame")
+        drow.pack(fill="x", padx=4, pady=(2, 0))
+        ttk.Label(drow, text="模板直出：", style="Panel.Soft.TLabel").pack(side="left")
+        for _g in ("人物", "场景", "道具"):
+            ttk.Button(drow, text="%s模板合并" % _g, style="Soft.TButton",
+                       command=lambda gg=_g: self.assemble_default(gg)).pack(
+                           side="left", padx=(4, 0))
         self._soft("识别 = 全新一轮：点击板块「🤖 智能识别」时自动清空③栏旧内容，"
                    "新结果回填后点「🔗 合并 → 提示词」→「开始生成」。"
-                   "图片按识别出的资产名自动命名（同名自动加序号）。",
+                   "图片按识别出的资产名自动命名（同名自动加序号）。"
+                   "「模板直出」无需识别，按模板默认值写入③栏。",
                    segbox, panel=True).pack(anchor="w", padx=6, pady=(0, 3))
 
         # 提示词
@@ -1756,6 +1952,8 @@ class App:
         self.log_write("[模式] 剧集资产（人物/场景/道具三板块）\n")
         # 初始填充风格小类选项 + 风格列表（依赖 search/style_list/style_state）
         self._on_big_change()
+        # 恢复持久化的展板版式与锁定状态（最后一步，避免被前面的状态刷新覆盖）
+        self._restore_layout_pref()
 
     # ---------------- 模式切换 ----------------
     def switch_mode(self):
@@ -1825,13 +2023,74 @@ class App:
         except Exception as exc:
             self.log_write("[提示] 风格联动失败：%s\n" % exc)
 
+    def _layout_locked(self):
+        """展板版式是否已锁定（锁定后不随角色/识别/切模板被改）。"""
+        return bool(getattr(self, "layout_lock", None) and self.layout_lock.get())
+
+    def _save_layout_pref(self):
+        """持久化版式索引 + 锁定状态到 config.json（重启后恢复）。"""
+        try:
+            cfg = load_config()
+            cfg["layout_index"] = int(self.layout_cb_index.get())
+            cfg["layout_lock"] = self._layout_locked()
+            save_config(cfg)
+        except Exception:
+            pass
+
+    def _on_layout_lock_change(self):
+        """勾选/取消「🔒 锁定版式」：锁定时记下当前版式，解锁时恢复可选。"""
+        locked = self._layout_locked()
+        if locked:
+            self._save_layout_pref()
+            self.log_write("[版式] 🔒 已锁定为「%s」——后续识别任意角色/切模板"
+                           "都不会再改版式；取消勾选可解锁\n" % self._layout_cb_text())
+            self.status.configure(text="🔒 展板版式已锁定：%s" % self._layout_cb_text(),
+                                  foreground="#0a7d32")
+        else:
+            self._save_layout_pref()
+            self.log_write("[版式] 已解锁，可重新选择展板版式\n")
+        # 同步下拉可用态：锁定时不可手动改；人物模板才可选
+        is_char = self._box_kind("人物") == "character"
+        try:
+            self.layout_cb.configure(
+                state=("disabled" if locked else ("readonly" if is_char else "disabled")))
+        except Exception:
+            pass
+
+    def _restore_layout_pref(self):
+        """启动时恢复持久化的版式索引与锁定状态（在 build 完成后调用）。"""
+        try:
+            cfg = load_config()
+            idx = int(cfg.get("layout_index") or 0)
+            n = len(ltm.choices()[0])
+            idx = max(0, min(n - 1, idx))
+            self.layout_cb_index.set(idx)
+            self.layout_cb.current(idx)
+            lock = bool(cfg.get("layout_lock", False))
+            self.layout_lock.set(lock)
+            is_char = self._box_kind("人物") == "character"
+            self.layout_cb.configure(
+                state=("disabled" if lock else ("readonly" if is_char else "disabled")))
+            if lock:
+                self.log_write("[版式] 已恢复锁定的展板版式「%s」\n" % self._layout_cb_text())
+        except Exception:
+            pass
+
     def _on_layout_change(self, source=None):
         """切换展板版式：同步索引与两个面板的下拉。
 
         剧集模式（三栏合成）不自动组装——版式在点「② 组装模板提示词」时
         生效（画幅随组装更新）；角色资产模式保留自动重组。"""
+        if self._layout_locked():
+            # 版式已锁定：忽略任何切换请求，把下拉拉回锁定值
+            try:
+                self.layout_cb.current(self.layout_cb_index.get())
+            except Exception:
+                pass
+            return
         if source is not None:
             self.layout_cb_index.set(source.current())
+        self._save_layout_pref()   # 记住用户选的版式，重启/识别第二个角色都跟随
         idx = self.layout_cb_index.get()
         try:
             self.layout_cb.current(idx)
@@ -1854,6 +2113,10 @@ class App:
                     "人物" in getattr(self, "box_widgets", {}):
                 self._reassemble_box("人物")
         self._auto_reassemble()
+        # 用户要求（2026-12-06）：切换展板版式后，提示词自动重拼并写回合并
+        # 提示词框——无需再点「🔗 合并 → 提示词」。③栏已按新版式重组，
+        # 这里静默把①③栏合并刷新进 prompt（空栏不动、不弹窗）。
+        self._auto_merge_to_prompt()
 
     def _show_preview(self, style):
         self.style_preview.configure(state="normal")
@@ -1945,25 +2208,41 @@ class App:
 
     def _on_box_tpl_change(self, group):
         """板块内切换模板：联动展板版式可用性；该板块已组装过（有缓存
-        字段）时立即用新模板重新组装③栏，避免「合并后提示词不跟随模板」。
-        最终提示词仍需点「🔗 合并 → 提示词」刷新。"""
+        字段）时立即用新模板重新组装③栏，并**自动把合并结果写回提示词框**
+        （用户要求 2026-12-06：切换模板时提示词依然自动改变到合并提示词框，
+        不必再点「🔗 合并 → 提示词」）。"""
         self._update_group_states()
         self.log_write("[板块] 「%s」模板已切换为「%s」\n" % (
             group, self.box_widgets[group]["tpl"].get()))
         if group in self.box_fields:
             self._reassemble_box(group)
+            self._auto_merge_to_prompt()
         else:
             self.log_write("[提示] 该板块尚未组装/识别，切换模板即生效\n")
 
     def _update_group_states(self):
-        """按人物板块当前模板更新展板版式可用性（版式仅人物模板可用）。"""
+        """按人物板块当前模板更新展板版式可用性（版式仅人物模板可用）。
+
+        版式锁定后：绝不改索引（不随角色/识别/切模板被重置），下拉保持
+        禁用。未锁定时：仅当人物模板非 character 才回落标准展板——但
+        用户手动选过版式（索引非 0）时也保留，避免识别第二个角色时
+        把选好的版式悄悄改掉。"""
         is_char = self._box_kind("人物") == "character"
-        if not is_char:
+        locked = self._layout_locked()
+        if not locked and not is_char and self.layout_cb_index.get() == 0:
             self.layout_cb_index.set(0)
             self.layout_cb.current(0)
-        self.layout_cb.configure(state=("readonly" if is_char else "disabled"))
+        if locked:
+            state = "disabled"
+        else:
+            state = "readonly" if is_char else "disabled"
+        try:
+            self.layout_cb.configure(state=state)
+        except Exception:
+            pass
         self.drama_layout_label.configure(
-            text="" if is_char else "（展板版式仅「人物设定」模板可选）")
+            text=("🔒 已锁定" if locked else
+                  ("" if is_char else "（展板版式仅「人物设定」模板可选）")))
 
     def _collect_field_specs(self, kind):
         """板块模板的字段 spec：[(key,label,default),...]。
@@ -2026,6 +2305,35 @@ class App:
         self.log_write("[命名] 「%s」板块已按命名「%s」重新组装，"
                        "请点「🔗 合并 → 提示词」更新最终提示词\n" % (
                            group, wname.get().strip() or "未命名"))
+
+    def assemble_default(self, group):
+        """「模板直出」：按该板块当前模板的**默认值**组装成品提示词，
+        写进③栏【板块】分段（不依赖网页智能识别、不占额度、纯本地）。
+
+        智能识别不可用（网页卡死/未登录/风控）时，这是完整的出图捷径：
+        点人物/场景/道具任一按钮 → 该板块模板默认字段组装 → 写入③栏；
+        可继续点其他板块；最后点「🔗 合并 → 提示词」统一合并出图。
+        命名框为空时自动填入模板默认名（方便后续改名/出图命名）。"""
+        if group not in self.box_widgets:
+            return
+        kind = self._box_kind(group)
+        fields = {k: d for k, _lab, d in db.TPL[kind]["fields"]}
+        res = self.assemble_box(kind, fields, group=group)
+        wname = self.box_widgets[group].get("name")
+        if wname is not None and not wname.get().strip():
+            try:
+                wname.delete(0, "end")
+                wname.insert(0, res.get("name") or "")
+            except Exception:
+                pass
+        self.log_write("[模板直出] 「%s」板块按模板「%s」默认值组装进③栏"
+                       "（%d 字，命名 %s）——无需智能识别，点其他板块继续，"
+                       "最后点「🔗 合并 → 提示词」出图\n" % (
+                           group, db.TPL[kind]["label"], len(res["positive"]),
+                           res.get("name") or "未命名"))
+        self.status.configure(
+            text="「%s」模板提示词已写入③栏，可继续点其他模板，"
+                 "最后点「🔗 合并 → 提示词」" % group, foreground="#0a7d32")
 
     def clear_box(self, group):
         """🗑 独立清除某板块：描述框、命名、识别字段与③栏分段一并清空，
@@ -2093,6 +2401,56 @@ class App:
         return vals[idx] if 0 <= idx < len(vals) else "standard"
 
     # ---------------- 🤖 智能体精准识别（复用豆包登录态） ----------------
+    def _ai_mark_busy(self, group):
+        """登记某板块进入 busy（记录时间戳，供僵尸自愈判定）。"""
+        self._ai_busy_groups.add(group)
+        self._ai_busy_ts[group] = time.time()
+
+    def _ai_mark_idle(self, group):
+        """清某板块 busy 忙态。"""
+        self._ai_busy_groups.discard(group)
+        self._ai_busy_ts.pop(group, None)
+
+    def _ai_cleanup_zombie(self, group, queue_items=None):
+        """清理僵尸 busy：任务线程没真正投递/异常死掉/工具曾强关时，
+        busy 会被遗留——此后智能识别、重取全被「已在识别中」误挡，永远
+        不执行。这里判定两类僵尸并解锁，返回是否清掉了某板块的僵尸。
+          ① 该 group 在 busy 但距进入已超 _ai_busy_stale（正常识别 10~40s，
+             绝不超 5 分钟）；
+          ② 该 group 在 busy 但 _ai_q 里已没有它排队的任务（任务线程早死，
+             不会再来 ai_done 触发 discard）。
+        queue_items：可选，传入则用它当「队列快照」判定（自测注入用）；
+        不传则读真实 _ai_q。"""
+        now = time.time()
+        cleaned = False
+        busy = set(self._ai_busy_groups)
+        for g in busy:
+            ts = self._ai_busy_ts.get(g, 0)
+            stale_time = (now - ts > self._ai_busy_stale) if ts else True
+            # 队列里是否还有该 group 的排队任务（正常识别线程一定投过队）
+            items = queue_items
+            if items is None:
+                try:
+                    items = list(self._ai_q.queue)
+                except Exception:
+                    items = None
+            if items is None:
+                q_has = True   # 读队列异常时保守：不误清
+            else:
+                q_has = False
+                for item in items:
+                    if isinstance(item, tuple) and len(item) > 4 and \
+                            item[4] == g and item[0] not in \
+                            ("__release__", "__prewarm__"):
+                        q_has = True
+                        break
+            if stale_time or not q_has:
+                self._ai_mark_idle(g)
+                cleaned = True
+                self.log_write("[智能识别] ⚠ 检测到「%s」板块忙态僵尸"
+                               "（任务线程未投递/异常退出），已自动解锁\n" % g)
+        return cleaned
+
     def ai_smart_extract(self, group):
         """🤖 板块智能识别入口：让豆包智能体按该板块模板提取字段。
 
@@ -2105,6 +2463,9 @@ class App:
         box = self.box_widgets.get(group)
         if box is None:
             return
+        # 入口先清僵尸 busy：任务线程早死/工具曾强关导致忙态遗留时，
+        # 否则会永远卡在「已在识别中」不执行——这是用户实测卡死的根因。
+        self._ai_cleanup_zombie(group)
         if group in self._ai_busy_groups:
             self.log_write("[智能识别] 「%s」板块已在识别中，请稍候…\n" % group)
             return
@@ -2133,6 +2494,11 @@ class App:
         account = "" if chosen == "默认" else chosen
         kind = self._box_kind(group)
         specs = self._collect_field_specs(kind)
+        # min_fields 必须在下面 _ai_last_job 记录前算好——曾因赋值被挪到
+        # 函数末尾，导致 ai_smart_extract 一进来就在 _ai_last_job 处抛
+        # UnboundLocalError，任务没投递、busy 却已加上，表现为「僵尸解锁」
+        # 反复刷屏但智能识别完全不执行。
+        min_fields = max(1, min(3, len(specs) // 3))
         tpl_label = db.TPL[kind]["label"]
         # 套入资产提取提示词：把该板块模板按默认值组装出的成品发给豆包作
         # 参考，AI 填的值能直接对齐模板文风
@@ -2149,7 +2515,7 @@ class App:
             example = ""
         prompt = ax.build_prompt(text, specs, tpl_label, example=example)
         queued = bool(self._ai_busy_groups)   # 其他板块正在识别 → 本板块排队
-        self._ai_busy_groups.add(group)
+        self._ai_mark_busy(group)
         self._ai_cancel_set.discard(group)
         self._ai_last_job[group] = {
             "prompt": prompt, "specs": list(specs), "min_fields": min_fields,
@@ -2181,16 +2547,33 @@ class App:
         # 识别 = 全新一轮：点击时清空上一轮产物（③栏/板块缓存/命名框），
         # 等新识别结果回填——旧资产不再和新资产串在同一张图里
         self._reset_asset_output(group)
-        min_fields = max(1, min(3, len(specs) // 3))
         threading.Thread(target=self._ai_extract_worker,
                          args=(prompt, specs, min_fields, account, group, text,
                                bool(self.ai_headless.get()), shared),
                          daemon=True).start()
 
-    def ai_cancel(self, group):
-        """⏹ 取消该板块识别：中断正在进行的抓取，或让排队任务直接跳过。"""
+    def ai_cancel(self, group, _q_items=None):
+        """⏹ 取消该板块识别：中断正在进行的抓取，或让排队任务直接跳过。
+
+        _q_items：可选的队列快照（自测注入用）；生产调用不传，
+        _ai_cleanup_zombie 会读真实 _ai_q。"""
         box = self.box_widgets.get(group)
-        if box is None or group not in self._ai_busy_groups:
+        if box is None:
+            return
+        # 先解锁僵尸忙态（任务线程早死/工具曾强关遗留）——若该板块在 busy
+        # 但队列里已无它排队的任务，_ai_cleanup_zombie 会直接清掉，
+        # 此时取消按钮点击即完成解锁，无需再等 ai_done。
+        self._ai_cleanup_zombie(group, queue_items=_q_items)
+        if group not in self._ai_busy_groups:
+            # 僵尸已被清掉 / 本就无任务：按钮复位即可
+            try:
+                box["btn"].configure(state="normal")
+                box["stop"].configure(state="disabled")
+                box["re"].configure(state="normal")
+                box["stat"].configure(text="")
+            except Exception:
+                pass
+            self.log_write("[智能识别] 「%s」板块无进行中的识别（忙态已解锁）。\n" % group)
             return
         self._ai_cancel_set.add(group)
         try:
@@ -2210,6 +2593,7 @@ class App:
         box = self.box_widgets.get(group)
         if box is None:
             return
+        self._ai_cleanup_zombie(group)   # 重取前同样先解锁僵尸忙态
         if group in self._ai_busy_groups:
             self.log_write("[智能识别] 「%s」板块正在识别中，无需重取。\n" % group)
             return
@@ -2229,7 +2613,7 @@ class App:
                 "正在生图：共用账号模式下不能同时识别。\n\n请等生成完成后再试。",
                 parent=self.root)
             return
-        self._ai_busy_groups.add(group)
+        self._ai_mark_busy(group)
         self._ai_cancel_set.discard(group)
         try:
             box["btn"].configure(state="disabled")
@@ -2266,8 +2650,24 @@ class App:
         headless：后台无窗口模式（仅在扫码登录时临时切可见窗口）。
         shared：与生图共用账号 profile。
         regrab：True=重新获取模式（不重发指令，只抓上一条回复）。"""
+        self._ensure_ai_thread()   # AI 常驻线程死了就自动重启，接着消费队列
         self._ai_q.put((prompt, list(specs), min_fields, account, group,
                         src, headless, shared, regrab))
+
+    def _ensure_ai_thread(self):
+        """投递识别任务前检查 AI 常驻线程是否存活；崩了立即重启。
+
+        _ai_loop 里的浏览器状态（pw/ctx）是线程局部变量，重启新线程会
+        重建它们（等于重开浏览器/重新扫码），这正是「恢复识别能力」的
+        效果。Queue 线程安全，重启后新线程接着消费堆在队列里的任务。
+        这是「完全没有反应」的最终保险：哪怕 _ai_loop 因未捕获异常终止，
+        下一次点智能识别也会自动把它拉活，任务不会永久卡死。"""
+        th = getattr(self, "_ai_thread", None)
+        if th is not None and th.is_alive():
+            return
+        self.log_write("[AI] 检测到识别线程已停止，自动重启以恢复智能识别…\n")
+        self._ai_thread = threading.Thread(target=self._ai_loop, daemon=True)
+        self._ai_thread.start()
 
     def _ai_loop(self):
         """AI 常驻线程：浏览器每账号只开一次、登录一次，之后所有识别复用
@@ -2357,128 +2757,147 @@ class App:
                 except Exception:
                     pass
                 continue
-            prompt, specs, min_fields, account, group, src, headless, shared, regrab = job
+            try:
+                prompt, specs, min_fields, account, group, src, headless, shared, regrab = job
 
-            def log(s):
-                self.q.put(("line", str(s).rstrip("\n") + "\n"))
+                def log(s):
+                    self.q.put(("line", str(s).rstrip("\n") + "\n"))
 
-            # 排队期间被用户取消的任务：直接跳过，不再启动
-            if group in self._ai_cancel_set:
-                self._ai_cancel_set.discard(group)
-                log("[智能识别] 「%s」板块的识别任务已在开始前取消。" % group)
-                self.q.put(("ai_done", ({}, "cancelled", "", 1, account,
-                                        group, src)))
-                continue
+                # 排队期间被用户取消的任务：直接跳过，不再启动
+                if group in self._ai_cancel_set:
+                    self._ai_cancel_set.discard(group)
+                    log("[智能识别] 「%s」板块的识别任务已在开始前取消。" % group)
+                    self.q.put(("ai_done", ({}, "cancelled", "", 1, account,
+                                            group, src)))
+                    continue
 
-            def _cancelled():
-                return group in self._ai_cancel_set
+                def _cancelled():
+                    return group in self._ai_cancel_set
 
-            got, err_kind, raw, code = {}, "", "", 0
-            last_exc = ""
-            scanned_visible = False   # 本次识别是否靠可见窗口扫码救回
-            captcha_solved = False    # 本次识别是否靠可见窗口完成人机验证
-            attempts = 0
-            while attempts < 2:
-                attempts += 1
-                try:
-                    if ctx is None or cur_account != account or \
-                            cur_headless != headless or cur_shared != shared:
-                        _launch(headless, account, shared)
-                    parsed, text, err = wg.run_ai_extract(
-                        ctx, prompt, specs, timeout=120, min_fields=min_fields,
-                        account=account, log=log, headless=cur_headless,
-                        cancel_check=_cancelled, regrab=regrab)
-                    if err == "captcha" and cur_headless:
-                        # 后台模式看不到豆包的人机验证弹层（点选图片+拖拽）
-                        # → 切出可见窗口重试；可见模式下 run_ai_extract 会
-                        # 就地等待用户完成点选
-                        log("[AI] 豆包触发了人机验证（后台模式看不见弹层）"
-                            "→ 切出可见浏览器窗口…")
-                        _launch(False, account, shared)
-                        captcha_solved = True
-                        log("[AI] 请在浏览器窗口里：点选符合描述的图片 → "
-                            "拖到下方 → 点「提交」（最长等 3 分钟）…")
+                got, err_kind, raw, code = {}, "", "", 0
+                last_exc = ""
+                scanned_visible = False   # 本次识别是否靠可见窗口扫码救回
+                captcha_solved = False    # 本次识别是否靠可见窗口完成人机验证
+                attempts = 0
+                while attempts < 2:
+                    attempts += 1
+                    try:
+                        if ctx is None or cur_account != account or \
+                                cur_headless != headless or cur_shared != shared:
+                            _launch(headless, account, shared)
                         parsed, text, err = wg.run_ai_extract(
-                            ctx, prompt, specs, timeout=120,
-                            min_fields=min_fields, account=account,
-                            log=log, headless=False,
+                            ctx, prompt, specs, timeout=120, min_fields=min_fields,
+                            account=account, log=log, headless=cur_headless,
                             cancel_check=_cancelled, regrab=regrab)
-                    if err == "not_logged_in":
-                        # 登录恢复唯一通道：弹出可见窗口扫码（手动登录）。
-                        # 借登录态/导入画布曾能骗过页面检测，但死会话会让
-                        # 发送静默失败（回车发不出、输入框残留），反而更难
-                        # 排查——回归最直白的方式：未登录就扫码。
-                        _drop_browser()
-                        log("[AI] 账号「%s」登录态失效 → 弹出浏览器窗口，"
-                            "请扫码登录（扫码后需在手机上点「确认」，"
-                            "最长等 5 分钟）…" % (account or "默认"))
-                        _launch(False, account, shared)
-                        try:
-                            ok = wg.wait_login_scan(ctx, seconds=300, log=log)
-                        except Exception:
-                            ok = False   # 扫码窗口被关闭等：不算异常
-                        if ok:
-                            scanned_visible = True
+                        if err == "captcha" and cur_headless:
+                            # 后台模式看不到豆包的人机验证弹层（点选图片+拖拽）
+                            # → 切出可见窗口重试；可见模式下 run_ai_extract 会
+                            # 就地等待用户完成点选
+                            log("[AI] 豆包触发了人机验证（后台模式看不见弹层）"
+                                "→ 切出可见浏览器窗口…")
+                            _launch(False, account, shared)
+                            captcha_solved = True
+                            log("[AI] 请在浏览器窗口里：点选符合描述的图片 → "
+                                "拖到下方 → 点「提交」（最长等 3 分钟）…")
                             parsed, text, err = wg.run_ai_extract(
                                 ctx, prompt, specs, timeout=120,
                                 min_fields=min_fields, account=account,
-                                log=log, headless=False)
-                        else:
-                            err = "login_scan_timeout"
-                    if err == "cancelled":
-                        # 用户取消：立即收尾，不走任何重试/扫码分支
+                                log=log, headless=False,
+                                cancel_check=_cancelled, regrab=regrab)
+                        if err == "not_logged_in":
+                            # 登录恢复唯一通道：弹出可见窗口扫码（手动登录）。
+                            # 借登录态/导入画布曾能骗过页面检测，但死会话会让
+                            # 发送静默失败（回车发不出、输入框残留），反而更难
+                            # 排查——回归最直白的方式：未登录就扫码。
+                            _drop_browser()
+                            log("[AI] 账号「%s」登录态失效 → 弹出浏览器窗口，"
+                                "请扫码登录（扫码后需在手机上点「确认」，"
+                                "最长等 5 分钟）…" % (account or "默认"))
+                            _launch(False, account, shared)
+                            try:
+                                ok = wg.wait_login_scan(ctx, seconds=300, log=log)
+                            except Exception:
+                                ok = False   # 扫码窗口被关闭等：不算异常
+                            if ok:
+                                scanned_visible = True
+                                parsed, text, err = wg.run_ai_extract(
+                                    ctx, prompt, specs, timeout=120,
+                                    min_fields=min_fields, account=account,
+                                    log=log, headless=False)
+                            else:
+                                err = "login_scan_timeout"
+                        if err == "cancelled":
+                            # 用户取消：立即收尾，不走任何重试/扫码分支
+                            got, raw, err_kind = parsed, text, err
+                            code = 1
+                            break
+                        if err == "send_failed":
+                            if attempts < 2:
+                                # 指令没发出去（输入框残留）：页面状态可疑，
+                                # 直接重开一轮再发（重试轮会重新 goto 聊天页）
+                                log("[AI] 指令未发送成功，自动重试一次…")
+                                continue
+                            # 重试仍发不出去：多半是「会话半死」——页面看着
+                            # 已登录但服务端会话已作废，回车发不出。清 Cookie
+                            # 强制出现登录墙，弹窗重新扫码。
+                            log("[AI] 重试仍发送失败 → 登录会话可能已失效，"
+                                "弹出浏览器窗口重新扫码…")
+                            _drop_browser()
+                            _launch(False, account, shared)
+                            try:
+                                ok = wg.force_relogin_scan(ctx, seconds=300, log=log)
+                            except Exception:
+                                ok = False
+                            if ok:
+                                scanned_visible = True
+                                parsed, text, err = wg.run_ai_extract(
+                                    ctx, prompt, specs, timeout=120,
+                                    min_fields=min_fields, account=account,
+                                    log=log, headless=False)
+                            else:
+                                err = "login_scan_timeout"
                         got, raw, err_kind = parsed, text, err
-                        code = 1
+                        code = 0 if not err else 1
                         break
-                    if err == "send_failed":
-                        if attempts < 2:
-                            # 指令没发出去（输入框残留）：页面状态可疑，
-                            # 直接重开一轮再发（重试轮会重新 goto 聊天页）
-                            log("[AI] 指令未发送成功，自动重试一次…")
-                            continue
-                        # 重试仍发不出去：多半是「会话半死」——页面看着
-                        # 已登录但服务端会话已作废，回车发不出。清 Cookie
-                        # 强制出现登录墙，弹窗重新扫码。
-                        log("[AI] 重试仍发送失败 → 登录会话可能已失效，"
-                            "弹出浏览器窗口重新扫码…")
+                    except Exception as exc:
+                        last_exc = "%s: %s" % (type(exc).__name__, exc)
+                        log("[智能识别] 异常（第 %d 次尝试）：%s" % (attempts, last_exc))
+                        # 常驻浏览器可能已损坏：丢弃实例；自动重试一次
                         _drop_browser()
-                        _launch(False, account, shared)
-                        try:
-                            ok = wg.force_relogin_scan(ctx, seconds=300, log=log)
-                        except Exception:
-                            ok = False
-                        if ok:
-                            scanned_visible = True
-                            parsed, text, err = wg.run_ai_extract(
-                                ctx, prompt, specs, timeout=120,
-                                min_fields=min_fields, account=account,
-                                log=log, headless=False)
-                        else:
-                            err = "login_scan_timeout"
-                    got, raw, err_kind = parsed, text, err
-                    code = 0 if not err else 1
-                    break
-                except Exception as exc:
-                    last_exc = "%s: %s" % (type(exc).__name__, exc)
-                    log("[智能识别] 异常（第 %d 次尝试）：%s" % (attempts, last_exc))
-                    # 常驻浏览器可能已损坏：丢弃实例；自动重试一次
+                        if attempts >= 2:
+                            err_kind, raw, code = "exception", last_exc, -1
+                if got and (scanned_visible or captcha_solved) and headless:
+                    # 靠可见窗口救回（扫码/人机验证）+ 成功，但本次本应后台模式：
+                    # 说明无窗口环境容易触发豆包风控 → 自动改回可见浏览器模式
+                    self.q.put(("line", "[AI] 后台无窗口模式容易触发豆包风控"
+                                "（人机验证/会话失效），已自动改回可见浏览器模式——"
+                                "下次识别直接用刚才的窗口，更稳定。\n"))
+                    self.q.put(("ai_pref", False))
+                self.q.put(("ai_done", (got, err_kind, raw, code, account, group, src)))
+                # 单账号模式：识别浏览器保持在线，生图子进程直接 CDP 复用
+                # 同一个浏览器（同登录态、零目录锁冲突），直到工具退出才关。
+            except Exception as exc:
+                # 单任务处理崩了不能让整个 AI 常驻线程死掉：否则后续所有
+                # 「智能识别/重取」任务堆在队列里没人消费，按钮永远没反应。
+                # 兜底：记日志 + 丢弃浏览器 + 走 ai_done 通道复位该板块 busy。
+                self.log_write("[AI] 识别任务异常终止（线程仍存活）：%s\n" % exc)
+                try:
                     _drop_browser()
-                    if attempts >= 2:
-                        err_kind, raw, code = "exception", last_exc, -1
-            if got and (scanned_visible or captcha_solved) and headless:
-                # 靠可见窗口救回（扫码/人机验证）+ 成功，但本次本应后台模式：
-                # 说明无窗口环境容易触发豆包风控 → 自动改回可见浏览器模式
-                self.q.put(("line", "[AI] 后台无窗口模式容易触发豆包风控"
-                            "（人机验证/会话失效），已自动改回可见浏览器模式——"
-                            "下次识别直接用刚才的窗口，更稳定。\n"))
-                self.q.put(("ai_pref", False))
-            self.q.put(("ai_done", (got, err_kind, raw, code, account, group, src)))
-            # 单账号模式：识别浏览器保持在线，生图子进程直接 CDP 复用
-            # 同一个浏览器（同登录态、零目录锁冲突），直到工具退出才关。
+                except Exception:
+                    pass
+                # 安全取变量（若异常发生在解包前，用空值兜底）
+                _acc = locals().get('account', '')
+                _grp = locals().get('group', '')
+                _src = locals().get('src', '')
+                try:
+                    self.q.put(("ai_done", ({}, "exception", str(exc), -1,
+                                _acc, _grp, _src)))
+                except Exception:
+                    pass
 
     def _apply_ai_fields(self, got, err_kind, raw, code, account, group, src=""):
         """主线程：把 AI 字段写进板块缓存并组装进③栏；失败给出明确提示。"""
-        self._ai_busy_groups.discard(group)
+        self._ai_mark_idle(group)
         box = self.box_widgets.get(group)
         try:
             box["btn"].configure(state="normal")   # 只恢复本板块按钮
@@ -2614,19 +3033,48 @@ class App:
             self.seg_style.insert("1.0", block)
             self.seg_use["style"].set(True)
 
-    def seg_merge(self):
-        """按勾选合并①③栏（未勾/空栏跳过）→ 写入提示词框。
+    def _merge_segments_silent(self):
+        """把当前①③栏按勾选静默合并写回提示词框（不弹窗、不写日志）。
 
-        ③栏永远只有最新一轮识别的内容（点击板块「🤖 智能识别」时自动
-        清空旧内容），合并 = ①风格块在前 + ③资产提示词 → 提示词框。
-        合并前对已识别板块做一次兜底重组（模板/版式/风格任一变化后，
-        ③栏可能停留旧文本）——保证合并出去的一定是当前版式的提示词。
+        供「切换模板/展板版式后自动刷新提示词框」复用：③栏已被重组到最新
+        版式/模板，这里只需把①风格 + ③资产按勾选合并写回 prompt。
+        返回是否真的写入了内容（空栏全未勾/为空时返回 False，不弹窗）。
         """
-        # 兜底重组：③栏停留旧版式文本时（人物板块组装后切过展板版式），
-        # 先按当前版式重组，保证合并出去的是最新提示词。只在「人物板块 +
-        # 当前版式非标准 + ③栏正文与当前版式组装结果不同」时触发——
-        # 这是版式切换已知会改正文的唯一路径；风格头/模板切换由各自事件
-        # 处理，不在此重复。
+        parts = []
+        if self.seg_use["style"].get() and self._seg_text("style"):
+            parts.append(self._seg_text("style"))
+        if self.seg_use["asset"].get() and self._seg_text("asset"):
+            parts.append(self._seg_text("asset"))
+        if not parts:
+            return False
+        merged = "\n\n".join(parts)
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", merged)
+        self.status.configure(
+            text="切换模板/版式，已自动更新提示词（共 %d 字），点「开始生成」出图" % len(merged),
+            foreground="#0a7d32")
+        return True
+
+    def _auto_merge_to_prompt(self):
+        """切换模板/展板版式后：自动把重组好的①③栏合并写回提示词框。
+
+        复用「🔗 合并 → 提示词」的兜底重组 + 合并逻辑，但**静默**——不弹窗、
+        不写日志，仅当①③栏有内容时刷新提示词框。这就是用户要的「切换模板
+        时提示词依然自动改变到合并提示词框」：不需要先点智能识别，只要板块
+        已组装过（③栏有缓存），切模板/版式即自动重拼并写回。"""
+        if self.seg_merge_rebuild():
+            self._merge_segments_silent()
+
+    def seg_merge_rebuild(self):
+        """合并前的兜底重组：③栏停留旧版式文本时按当前版式/模板重拼。
+
+        人物板块组装后若切过展板版式，③栏可能还留着旧版式的正文；这里
+        先按当前版式重组人物板块，保证合并出去的一定是当前版式的提示词。
+        只在「人物板块 + 当前版式非标准 + ③栏正文与当前版式组装结果不同」
+        时触发——这是版式切换已知会改正文的唯一路径；风格头/模板切换由
+        各自事件处理，不在此重复。返回是否真的重组过任板块（无板块缓存
+        时返回 False，调用方可据此决定是否写回提示词框）。"""
+        rebuilt = False
         for g in list(self.box_widgets.keys()):
             if g not in self.box_fields:
                 continue
@@ -2637,6 +3085,7 @@ class App:
             out = (self.box_outputs.get(g) or "").strip()
             if not out:
                 self.assemble_box(kind_g, self.box_fields[g], group=g)
+                rebuilt = True
                 continue
             if cur_key == "standard":
                 continue
@@ -2646,6 +3095,18 @@ class App:
                                 layout_key=cur_key)
             if (probe.get("positive") or "").strip() != out:
                 self.assemble_box(kind_g, self.box_fields[g], group=g)
+                rebuilt = True
+        return rebuilt
+
+    def seg_merge(self):
+        """按勾选合并①③栏（未勾/空栏跳过）→ 写入提示词框。
+
+        ③栏永远只有最新一轮识别的内容（点击板块「🤖 智能识别」时自动
+        清空旧内容），合并 = ①风格块在前 + ③资产提示词 → 提示词框。
+        合并前对已识别板块做一次兜底重组（模板/版式/风格任一变化后，
+        ③栏可能停留旧文本）——保证合并出去的一定是当前版式的提示词。
+        """
+        self.seg_merge_rebuild()
         parts = []
         if self.seg_use["style"].get() and self._seg_text("style"):
             parts.append(self._seg_text("style"))
@@ -2942,7 +3403,7 @@ class App:
 
     def _refresh_engine_button(self):
         eng = self._engine()
-        short = "豆包" if eng == "doubao" else "Agnes"
+        short = {"doubao": "豆包", "agnes": "Agnes", "custom": "自定义模型"}.get(eng, eng)
         try:
             self.btn_engine.configure(text="⚙ 模型设置（%s）" % short)
         except Exception:
@@ -2951,8 +3412,9 @@ class App:
     def open_engine_settings(self):
         EngineSettingsDialog(self.root, on_saved=lambda _eng: (
             self._refresh_engine_button(),
-            self.log_write("[设置] 生图引擎已切换为「%s」\n" % (
-                "豆包画布" if _eng == "doubao" else "Agnes AI API"))))
+            self.log_write("[设置] 生图引擎已切换为「%s」\n" % {
+                "doubao": "豆包画布", "agnes": "Agnes AI API",
+                "custom": "自定义模型"}.get(_eng, _eng))))
 
     def start(self):
         if self.running:
@@ -2999,12 +3461,13 @@ class App:
                      for i in range(count)]
         engine = self._engine()
         agnes_cfg = load_engine_cfg()
-        if engine == "agnes" and not agnes_cfg["api_key"]:
-            messagebox.showwarning(
-                "模型设置",
-                "已选择 Agnes AI 引擎但未配置 API Key。\n\n"
-                "点「⚙ 模型设置」填写 Key（platform.agnes-ai.com 注册获取）。",
-                parent=self.root)
+        if engine in API_ENGINES and not agnes_cfg["api_key"]:
+            _tip = ("自定义模型" if engine == "custom"
+                    else "Agnes AI") + " 引擎未配置 API Key。"
+            _extra = ("\n\n点「⚙ 模型设置」填写 地址 + Key + 模型 ID。"
+                      if engine == "custom"
+                      else "\n\n点「⚙ 模型设置」填写 Key（platform.agnes-ai.com 注册获取）。")
+            messagebox.showwarning("模型设置", _tip + _extra, parent=self.root)
             return
         opts = {"tasks": tasks, "ratio": self.ratio.get(),
                 "enhance": bool(self.enhance.get()), "transparent": bool(self.transparent.get()),
@@ -3012,9 +3475,10 @@ class App:
                 "account": self.account_cb.get() or "默认",
                 "auto_switch": bool(self.auto_switch.get()),
                 "silent": bool(self.silent.get())}
-        if engine == "agnes" and (opts["enhance"] or opts["transparent"]):
+        if engine in API_ENGINES and (opts["enhance"] or opts["transparent"]):
             opts["enhance"] = opts["transparent"] = False
-            self.log_write("[设置] Agnes 引擎暂不支持「变清晰/透明背景」，本次已自动忽略\n")
+            self.log_write("[设置] %s 引擎暂不支持「变清晰/透明背景」，本次已自动忽略\n"
+                           % ("自定义模型" if engine == "custom" else "Agnes"))
         self.running = True
         self._cancel_gen = False
         self.go.configure(state="disabled")
@@ -3024,7 +3488,8 @@ class App:
         except Exception:
             pass
         style_note = ("风格：" + self.current_style["name"]) if (self.current_style and self.use_style.get()) else "无风格前缀"
-        eng_note = "Agnes AI" if engine == "agnes" else "豆包画布"
+        eng_note = {"doubao": "豆包画布", "agnes": "Agnes AI",
+                    "custom": "自定义模型"}.get(engine, engine)
         self.status.configure(text="生成中…（%s）" % style_note, foreground="#a15c00")
         self.q.put(("line", "[引擎] %s | %s | 画幅 %s | 变清晰 %s | 任务数 %d | 命名 %s | %s\n" % (
             eng_note, style_note, opts["ratio"], "开" if opts["enhance"] else "关", len(tasks),
@@ -3037,8 +3502,9 @@ class App:
         """跑单次 generate 子进程。返回 (exit_code, result_json, error_kind)。"""
         self.q.put(("phase", (ti, total, "submit")))
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
-        if opts.get("engine") == "agnes":
-            # Agnes API 直连：不需要豆包浏览器/登录态，Key 经环境变量传给 worker
+        if opts.get("engine") in API_ENGINES:
+            # Agnes / 自定义模型 都走 OpenAI 兼容 API 直连：不需要豆包浏览器
+            # 与登录态，Key/地址/模型经环境变量传给 worker（agnes 子命令）
             ec = load_engine_cfg()
             cmd = worker_cmd(["--output", str(self.output_dir),
                               "agnes", "--prompt", task["prompt"],
@@ -3126,6 +3592,77 @@ class App:
                        "智能识别/生图直接复用这个窗口。\n" % name)
         threading.Thread(target=self._session_login_worker,
                          args=(name,), daemon=True).start()
+
+    def reset_web_session(self):
+        """🔄 恢复网页对话：网页卡死/识别卡在僵尸忙态时的干净重建入口。
+
+        与「会话登录」的区别：会话登录会 CDP 复用当前在线窗口——如果那
+        个窗口已卡死（页面状态坏/CDP 半死），登录/识别都在坏窗口上做，
+        照样卡。这里走 webgen login --reset：强关旧浏览器进程 + 清 CDP
+        端口记录，全新开一个干净窗口重新扫码。同时清掉 AI 识别线程的旧
+        浏览器引用，避免它继续连着已死的窗口。
+        """
+        if not messagebox.askyesno(
+                "恢复网页对话",
+                "这会：\n"
+                "① 关闭本工具打开的旧浏览器窗口（不会碰你自己开的浏览器）\n"
+                "② 清除旧连接记录，弹一个干净窗口重新扫码登录\n"
+                "③ 重置卡住的识别状态\n\n"
+                "确定恢复吗？", parent=self.root):
+            return
+        # 清掉各板块僵尸忙态，避免恢复后仍卡「已在识别中」
+        for g in list(self._ai_busy_groups):
+            self._ai_mark_idle(g)
+        self._ai_cancel_set.clear()
+        for g, w in self.box_widgets.items():
+            try:
+                w["btn"].configure(state="normal")
+                w["stop"].configure(state="disabled")
+                w["stat"].configure(text="")
+            except Exception:
+                pass
+        # 通知 AI 线程丢弃旧浏览器连接（best effort，线程死了也无妨）
+        try:
+            self._ai_q.put(("__release__", threading.Event()))
+        except Exception:
+            pass
+        name = self.account_cb.get().strip() or "默认"
+        self.log_write("[恢复] 正在关闭旧浏览器并全新打开登录窗口（账号 %s），"
+                       "请在弹窗里扫码（手机上点「确认」）…\n" % name)
+        self.status.configure(text="🔄 正在恢复网页对话…（弹窗扫码）",
+                              foreground="#6b3fa0")
+        threading.Thread(target=self._reset_web_worker, args=(name,),
+                         daemon=True).start()
+
+    def _reset_web_worker(self, name):
+        """后台跑 webgen login --reset --fresh：强关旧窗口 + 全新扫码。"""
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        login_args = ["login", "--reset", "--fresh"]
+        if name != "默认":
+            login_args += ["--account", name]
+        cmd = worker_cmd(login_args)
+        ok = False
+        try:
+            proc = subprocess.Popen(cmd, creationflags=POPEN_FLAGS,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    bufsize=1, env=env, cwd=str(HERE))
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line:
+                    self.q.put(("line", line + "\n"))
+                if "登录成功" in line or "已登录（登录态有效）" in line:
+                    ok = True
+                    break
+        except Exception as exc:
+            self.q.put(("line", "[恢复] 打开登录窗口失败：%s\n" % exc))
+        if ok:
+            self._drain_login_stdout(proc)
+            self.q.put(("line", "[恢复] ✓ 网页对话已恢复（全新窗口，扫码登录成功）。"
+                                "现在可点「🤖 智能识别」或「模板直出」。\n"))
+            self.q.put(("refresh_accounts", None))
+        else:
+            self.q.put(("line", "[恢复] ✗ 未完成（超时或窗口被关闭），可重试。\n"))
 
     def _drain_login_stdout(self, proc):
         """持续排空登录保活进程的输出管道（读到登录成功标志后调用）。
@@ -3346,11 +3883,11 @@ class App:
                     self.q.put(("line", "[账号] 「%s」未登录：请点「重新登录」扫码后重试，"
                                 "或换一个账号\n" % account))
                 elif error_kind == "no_key":
-                    self.q.put(("line", "[设置] Agnes 引擎未配置 API Key："
-                                "点「⚙ 模型设置」填写 Key 后重试\n"))
+                    self.q.put(("line", "[设置] API 引擎未配置 Key："
+                                "点「⚙ 模型设置」填写 地址 + Key + 模型 ID 后重试\n"))
                 elif error_kind == "auth":
-                    self.q.put(("line", "[设置] Agnes API Key 无效或已过期（401/403）："
-                                "到 platform.agnes-ai.com 控制台重新生成 Key，"
+                    self.q.put(("line", "[设置] API Key 无效或已过期（401/403）："
+                                "到对应平台控制台重新生成 Key，"
                                 "点「⚙ 模型设置」更新\n"))
                 self.q.put(("line", "[失败] 任务 %d/%d 未成功（退出码 %s，详见上方日志）\n" % (i, total, code)))
                 break
@@ -3643,6 +4180,40 @@ def main():
         # 恢复标准展板，避免影响后续依赖标准版式文案的断言
         app.layout_cb_index.set(0)
         app._on_layout_change()
+        # 版式锁定回归：锁定后切模板/切人物模板不改版式，切版式请求被忽略，
+        # 且偏好写入配置。用 try/finally 还原真实配置，避免污染用户设置。
+        _layout_cfg_backup = {k: load_config().get(k)
+                              for k in ("layout_index", "layout_lock")}
+        try:
+            app.layout_cb_index.set(2)   # 特写三视图板
+            app.layout_lock.set(True)
+            app._on_layout_lock_change()
+            assert app._layout_locked()
+            assert app.layout_cb_index.get() == 2
+            # 切到非人物模板：锁定时不重置版式
+            app.box_widgets["人物"]["tpl"].set(db.TPL["interior"]["label"])
+            app._update_group_states()
+            assert app.layout_cb_index.get() == 2, "锁定后版式被切模板重置"
+            # 强行切版式请求被忽略
+            app._on_layout_change()
+            assert app.layout_cb_index.get() == 2, "锁定后版式被切换"
+            cfg = load_config()
+            assert cfg.get("layout_index") == 2 and cfg.get("layout_lock") is True
+            # 解锁恢复
+            app.layout_lock.set(False)
+            app._on_layout_lock_change()
+            assert not app._layout_locked()
+        finally:
+            _cfg = load_config()
+            for k, v in _layout_cfg_backup.items():
+                if v is None:
+                    _cfg.pop(k, None)
+                else:
+                    _cfg[k] = v
+            save_config(_cfg)
+            app.box_widgets["人物"]["tpl"].set(db.TPL["character"]["label"])
+            app.layout_cb_index.set(0)
+            app._on_layout_change()
         # 清除按钮：独立清空单板块（描述/命名/字段/③栏分段），其他板块不动
         app.clear_box("场景")
         assert "场景" not in app.box_outputs and "场景" not in app.box_fields
@@ -3658,14 +4229,25 @@ def main():
         app._ai_last_job["场景"] = {"prompt": "p", "specs": [], "min_fields": 1,
                                     "account": "", "src": "s",
                                     "headless": False, "shared": True}
-        app._ai_busy_groups.add("场景")
-        app.ai_cancel("场景")           # 排队任务取消：登记后可被跳过
+        # 正常在识别中：登记 busy 时间戳 + 取消走 cancel_set 路径。
+        # 用注入队列快照判定「有排队任务」，避免自测里 _ai_loop 线程抢走
+        # 真实 _ai_q 的任务导致误判僵尸。
+        app._ai_mark_busy("场景")
+        app.ai_cancel("场景", _q_items=[("p", [], 1, "", "场景", "s",
+                                          False, True, False)])
         assert "场景" in app._ai_cancel_set
-        app._ai_busy_groups.discard("场景")
+        app._ai_mark_idle("场景")
         app._apply_ai_fields({}, "cancelled", "", 1, "", "场景", "s")
         assert "场景" not in app._ai_busy_groups   # 取消后忙态已复位
-        # 引擎设置：Agnes 配置存取往返 + 按钮文案 + webgen agnes 子命令在位
-        _ec_backup = load_engine_cfg()
+        # 僵尸自愈回归：模拟「道具」板块忙态遗留但队列里无它的任务
+        # （线程早死/工具强关场景）→ _ai_cleanup_zombie 应自动解锁
+        app._ai_mark_busy("道具")
+        assert "道具" in app._ai_busy_groups          # 当前仍标 busy
+        assert app._ai_cleanup_zombie("道具", queue_items=[])  # 队列无任务→清理
+        assert "道具" not in app._ai_busy_groups       # 已解锁
+        assert "道具" not in app._ai_busy_ts
+        # 引擎设置：三引擎配置独立存取（互不覆盖）+ 按钮文案 + 自动完善
+        _eng_cfg_backup = dict(load_config())
         try:
             save_engine_cfg({"engine": "agnes", "api_key": "sk-test-123",
                              "base_url": "https://api.agnes-ai.cn/v1",
@@ -3676,10 +4258,62 @@ def main():
             assert ec["model"] == "agnes-image-2.0-flash" and ec["size"] == "4K"
             app._refresh_engine_button()
             assert "（Agnes）" in app.btn_engine.cget("text")
+            # 自定义模型：custom 引擎存取往返 + 按钮文案 + API_ENGINES 归属
+            save_engine_cfg({"engine": "custom", "api_key": "sk-custom-xyz",
+                             "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                             "model": "qwen-image", "size": "2K"})
+            ec = load_engine_cfg()
+            assert ec["engine"] == "custom" and ec["api_key"] == "sk-custom-xyz"
+            assert ec["model"] == "qwen-image"
+            app._refresh_engine_button()
+            assert "（自定义模型）" in app.btn_engine.cget("text")
+            assert "custom" in API_ENGINES and "agnes" in API_ENGINES
+            # 独立性核心回归：写 custom 后，agnes 的配置仍在、没被覆盖
+            ec_ag = load_engine_cfg("agnes")
+            assert ec_ag["api_key"] == "sk-test-123" and ec_ag["size"] == "4K", \
+                "切到 custom 后 agnes 配置被覆盖"
+            ec_cu = load_engine_cfg("custom")
+            assert ec_cu["api_key"] == "sk-custom-xyz"
+            # 显式读某引擎不受当前选中引擎影响
+            save_engine_cfg({"engine": "agnes", "api_key": "sk-ag-2",
+                             "base_url": "https://apihub.agnes-ai.com/v1",
+                             "model": "agnes-image-2.1-flash", "size": "2K"})
+            assert load_engine_cfg("custom")["api_key"] == "sk-custom-xyz"
+            # 自动完善：地址填完整端点自动精简成 /v1
+            assert normalize_api_base(
+                "https://api.lk888.ai/v1/images/generations") == \
+                "https://api.lk888.ai/v1"
+            assert normalize_api_base("https://api.agnes-ai.cn/v1/") == \
+                "https://api.agnes-ai.cn/v1"
+            # 独立键名隔离
+            assert _engine_key("agnes", "api_key") == "eng_agnes_api_key"
+            assert _engine_key("custom", "api_key") == "eng_custom_api_key"
+            # 旧键迁移：清掉独立键、注入旧 agnes_*，agnes/custom 都继承旧值
+            _mig = load_config()
+            for k in list(_mig):
+                if k.startswith("eng_"):
+                    _mig.pop(k, None)
+            _mig["agnes_base_url"] = "https://legacy.example/v1"
+            _mig["agnes_model"] = "legacy-model"
+            save_config(_mig)
+            assert load_engine_cfg("agnes")["model"] == "legacy-model"
+            assert load_engine_cfg("custom")["model"] == "legacy-model"
         finally:
-            save_engine_cfg(_ec_backup)   # 还原真实配置
-        assert app._engine() in ("doubao", "agnes")
+            save_config(_eng_cfg_backup)   # 全量还原真实配置（含所有引擎键）
+        assert app._engine() in ("doubao", "agnes", "custom")
         assert callable(wg.cmd_agnes) and callable(EngineSettingsDialog)
+        # Agnes/自定义端点拼接：填到 /v1 或填完整端点都不重复追加
+        # （用户实测填完整端点导致 /images/generations/images/generations → 404）
+        assert wg.agnes_endpoint_url("https://api.agnes-ai.cn/v1") == \
+            "https://api.agnes-ai.cn/v1/images/generations"
+        assert wg.agnes_endpoint_url("https://api.agnes-ai.cn/v1/") == \
+            "https://api.agnes-ai.cn/v1/images/generations"
+        assert wg.agnes_endpoint_url(
+            "https://host/v1/images/generations") == \
+            "https://host/v1/images/generations"
+        # 恢复网页对话：reset 入口 + webgen login --reset 参数在位
+        assert callable(app.reset_web_session) and callable(app._reset_web_worker)
+        assert "--reset" in open(wg.__file__, encoding="utf-8").read()
         # 合并兜底重组：人物板块 ③栏停留旧版式（standard）文本 + 当前选特写
         # 版式 → seg_merge 触发前自动按当前版式重组；③栏已是当前版式则不动
         app.layout_cb_index.set(0)
@@ -3783,6 +4417,18 @@ def main():
             assert ptext2.startswith("风格定义【")
             assert ("风格定义【%s】" % new_name) in ptext2
             assert ("风格定义【%s】" % old_name.replace("【", "").replace("】", "")) not in ptext2
+        # 模板直出：按模板默认值写入③栏（不依赖智能识别/忙态）
+        app.clear_box("人物")
+        app.clear_box("场景")
+        app.clear_box("道具")
+        for g in ("人物", "场景", "道具"):
+            app.assemble_default(g)
+            assert g in app.box_outputs and len(app.box_outputs[g]) > 20
+            assert "【%s】" % g in app.seg_asset.get("1.0", "end")
+        # 模板直出不应碰识别忙态（完全绕开网页识别）
+        assert not app._ai_busy_groups
+        app.seg_merge()
+        assert "【人物】" in app.prompt.get("1.0", "end")
         # 道具图同样统一浅灰背景；神兽类背景仍跟随风格
         rprop = db.assemble("prop", {k: v for k, _l, v in db.TPL["prop"]["fields"]},
                             follow_style="任意风格")
@@ -3970,6 +4616,51 @@ def main():
         assert app.seg_asset.get("1.0", "end").strip() == ""
         assert not app.box_fields and not app.box_outputs
         assert app.box_widgets["道具"]["name"].get() == ""
+        # 智能识别入口不崩溃回归：曾因 _ai_last_job 里引用 min_fields，而
+        # min_fields 赋值被放在函数末尾 → UnboundLocalError 一进来就崩，
+        # busy 已登记但任务没投递，表现为「僵尸解锁刷屏但完全不执行」。
+        # 这里真调 ai_smart_extract 走到 _ai_last_job 写入处（旧代码必崩），
+        # 临时替换 worker 线程体避免真去连浏览器。
+        _orig_worker = app._ai_extract_worker
+        app._ai_extract_worker = lambda *a, **k: None
+        try:
+            app.box_widgets["人物"]["src"].delete("1.0", "end")
+            app.box_widgets["人物"]["src"].insert("1.0", "黑发男子，黑色西装")
+            app._ai_busy_groups.discard("人物")
+            app.ai_smart_extract("人物")
+            assert "人物" in app._ai_last_job, "_ai_last_job 未写入（入口崩溃）"
+            assert isinstance(app._ai_last_job["人物"]["min_fields"], int) and \
+                app._ai_last_job["人物"]["min_fields"] >= 1, "min_fields 非法"
+            assert "人物" in app._ai_busy_groups, "busy 未登记"
+        finally:
+            app._ai_extract_worker = _orig_worker
+            app._ai_mark_idle("人物")
+            app._ai_cancel_set.discard("人物")
+        # 引擎切换回归：从豆包切到 Agnes，Agnes 自己的配置不能被豆包的空
+        # 输入框覆盖（ComboboxSelected 时下拉已是新引擎，必须用 _shown_engine
+        # 暂存旧引擎）。真构造弹窗、真触发切换，断言 agnes 槽的 Key 不丢。
+        _dlg_cfg_backup = dict(load_config())
+        try:
+            _probe_key = "sk-agnes-probe-9988"
+            save_engine_cfg({"engine": "agnes", "api_key": _probe_key,
+                             "base_url": "https://agnes.example/v1",
+                             "model": "probe-model", "size": "4K"})
+            save_engine_cfg({"engine": "doubao", "api_key": "", "base_url": "",
+                             "model": "", "size": "2K"}, set_current=False)
+            _dlg = EngineSettingsDialog(root, on_saved=None)
+            _dlg.withdraw()
+            assert _dlg._engine_cache["agnes"]["api_key"] == _probe_key, \
+                "弹窗初始化未读到 agnes 独立配置"
+            # 模拟：当前显示豆包（空框）→ 下拉切到 agnes 索引 → 触发切换
+            _dlg.engine_cb.current(1)   # ENGINE_LABELS[1] = agnes
+            _dlg._on_engine_changed()
+            assert _dlg._engine_cache["agnes"]["api_key"] == _probe_key, \
+                "切到 Agnes 后其 Key 被豆包空输入覆盖（切换暂存引擎用错）"
+            assert _dlg.key_e.get().strip() == _probe_key, \
+                "切到 Agnes 后输入框没载回它自己的 Key"
+            _dlg.destroy()
+        finally:
+            save_config(_dlg_cfg_backup)   # 全量还原真实配置
         root.after(1500, root.destroy)
         root.mainloop()
         print("SELFTEST_OK")

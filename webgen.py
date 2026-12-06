@@ -607,8 +607,26 @@ def ensure_page_login(ctx, page, account="", allow_import=True) -> bool:
 
 def cmd_login(args):
     pf = account_dir(getattr(args, "account", None) or "")
-    # 复用已在线的浏览器（识别/生图正在用的那个）；不在线才新开
-    pw, ctx, reused = acquire_browser(headless=args.headless, profile=pf)
+    if getattr(args, "reset", False):
+        # 「恢复网页对话」：彻底关掉该 profile 的旧浏览器（可能已卡死/页面
+        # 状态损坏）+ 删掉 CDP 端口记录，强制全新开一个干净窗口重新扫码。
+        # 不这么做的话 acquire_browser 会 CDP 复用那个坏窗口，扫码/登录都
+        # 在坏窗口上完成，识别照样卡死（用户实测）。
+        killed = _kill_stale_profile_browsers(pf)
+        print("[reset] 已关闭 %d 个旧浏览器进程（仅本工具 profile）" % killed,
+              flush=True)
+        try:
+            port_file = pf / "driver-port.txt"
+            if port_file.exists():
+                port_file.unlink()
+                print("[reset] 已清除旧 CDP 端口记录，将全新开窗口", flush=True)
+        except Exception as exc:
+            print("[reset] 清除端口记录失败：%s" % exc, flush=True)
+        pw, ctx, _ch = launch_browser(headless=args.headless, profile=pf)
+        reused = False
+    else:
+        # 复用已在线的浏览器（识别/生图正在用的那个）；不在线才新开
+        pw, ctx, reused = acquire_browser(headless=args.headless, profile=pf)
     jar, note = load_workbench_cookies() if not args.fresh else (None, "使用全新登录")
     print("[cookie] %s" % note, flush=True)
     if jar:
@@ -1309,6 +1327,18 @@ def cmd_refetch(args):
         pw.stop()
 
 
+def agnes_endpoint_url(base: str) -> str:
+    """拼出生图端点：base 已带 /images/generations 就不重复追加。
+
+    OpenAI 兼容平台的「API 地址」用户常填成 https://host/v1 或完整的
+    https://host/v1/images/generations 两种；后者若再拼一次会得到
+    /images/generations/images/generations → HTTP 404（用户实测）。
+    """
+    b = (base or "").strip().rstrip("/")
+    endpoint = "/images/generations"
+    return b if b.endswith(endpoint) else (b + endpoint)
+
+
 def cmd_agnes(args):
     """Agnes AI API 生图（文生图，不依赖豆包/浏览器/登录态）。
 
@@ -1337,12 +1367,24 @@ def cmd_agnes(args):
     print("[agnes] 引擎=Agnes AI | 模型=%s | 档位=%s | 画幅=%s" % (model, size, ratio),
           flush=True)
     print("[agnes] 正在提交…", flush=True)
-    payload = {"model": model, "prompt": args.prompt, "size": size,
+    payload = {"model": model, "prompt": args.prompt,
                "extra_body": {"response_format": "url"}}
-    if ratio:
-        payload["ratio"] = ratio
+    # TT Image 2.6：size 只接受像素写法，1K/2K/4K 属清晰度档位，
+    # 必须改用 resolution + aspect_ratio（平台实测 400 报错已明确提示）。
+    if "tt-image" in model.lower() or "lk888" in base.lower():
+        # resolution 档位只有 auto/1K/2K/4K；3K 就近取 4K
+        payload["resolution"] = {"3K": "4K"}.get(size, size if size in ("1K", "2K", "4K") else "auto")
+        if ratio:
+            payload["aspect_ratio"] = ratio
+    else:
+        payload["size"] = size
+        if ratio:
+            payload["ratio"] = ratio
+    # 地址已带完整端点就不再追加（用户实测拼两次 → HTTP 404）。
+    api_url = agnes_endpoint_url(base)
+    print("[agnes] 请求地址：%s" % api_url, flush=True)
     req = urllib.request.Request(
-        base + "/images/generations",
+        api_url,
         data=json.dumps(payload).encode("utf-8"),
         headers={"Authorization": "Bearer " + api_key,
                  "Content-Type": "application/json"},
@@ -2171,6 +2213,8 @@ def main():
     login = sub.add_parser("login", help="导入 Cookie 或扫码登录（--account 登记新账号）")
     login.add_argument("--headless", action="store_true")
     login.add_argument("--fresh", action="store_true", help="不搬运 Cookie，全新扫码")
+    login.add_argument("--reset", action="store_true",
+                       help="恢复网页对话：强关旧浏览器+清 CDP 端口，全新开窗口扫码")
     login.add_argument("--account", default=None, help="账号名（存入 accounts/<名>/ 独立 profile）")
 
     capture = sub.add_parser("capture", help="抓包模式：手动生成一次 5.5，全程记录请求")
