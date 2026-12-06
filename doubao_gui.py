@@ -3089,7 +3089,7 @@ class App:
 
     def _worker(self, opts):
         total = len(opts["tasks"])
-        ok_n = fail_n = 0
+        ok_n = fail_n = quota_n = 0
         login_tried = set()   # 每个账号只自动弹登录窗重试一次，防死循环
         for i, task in enumerate(opts["tasks"], 1):
             if self._cancel_gen:
@@ -3128,7 +3128,12 @@ class App:
                         continue   # 登录成功，同一账号重试生图
                     self.q.put(("line", "[账号] 「%s」登录未完成/超时，任务终止。\n" % account))
                 fail_n += 1
-                if error_kind == "not_logged_in":
+                if error_kind == "quota":
+                    quota_n += 1
+                    self.q.put(("line", "[额度] 「%s」免费生图额度已用尽（豆包平台限制，"
+                                "非工具故障）：升级豆包标准套餐 / 等额度刷新"
+                                "（通常次日）/ 换一个有额度的账号后重试。\n" % account))
+                elif error_kind == "not_logged_in":
                     self.q.put(("line", "[账号] 「%s」未登录：请点「重新登录」扫码后重试，"
                                 "或换一个账号\n" % account))
                 self.q.put(("line", "[失败] 任务 %d/%d 未成功（退出码 %s，详见上方日志）\n" % (i, total, code)))
@@ -3141,8 +3146,16 @@ class App:
             self.q.put(("popup", ("info", "生成完成",
                                   "全部 %d 个任务成功，图片已保存到 results 文件夹。" % ok_n)))
         elif ok_n == 0:
-            self.q.put(("popup", ("warning", "生成失败",
-                                  "全部任务未成功，请查看日志区的错误信息。")))
+            if quota_n == fail_n:
+                self.q.put(("popup", ("warning", "生成失败：免费额度用尽",
+                              "所有尝试过的账号免费生图额度都已用尽"
+                              "（豆包平台限制，非工具故障）。\n\n可以：\n"
+                              "① 升级豆包标准套餐继续用\n"
+                              "② 等额度刷新（通常次日恢复）\n"
+                              "③ 换一个有额度的账号再点「开始生成」")))
+            else:
+                self.q.put(("popup", ("warning", "生成失败",
+                                      "全部任务未成功，请查看日志区的错误信息。")))
         else:
             self.q.put(("popup", ("warning", "生成完成（部分失败）",
                                   "成功 %d 个，失败 %d 个，详情见日志。" % (ok_n, fail_n))))

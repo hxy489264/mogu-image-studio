@@ -118,6 +118,26 @@ def is_quota_error(text) -> bool:
     return bool(text) and bool(QUOTA_PAT.search(str(text)))
 
 
+def _err_line(text, max_len=400):
+    """从异常文本里挑出有意义的一行。
+
+    page.evaluate 抛出的 JS 异常 str() 形如：
+        Error: /creativity/... 业务码 4010：免费额度已用尽，升级…
+            at async <anonymous>:337:30
+    末行是堆栈帧（看不出真因）——必须取含业务信息的行，
+    否则「额度用尽」被显示成 at async xxx，也无法归类为 quota。
+    """
+    lines = [l.strip() for l in str(text).strip().splitlines() if l.strip()]
+    if not lines:
+        return str(text)[:max_len]
+    for l in lines:
+        if l.startswith("at ") or l.startswith("at\t"):
+            continue
+        if any(k in l for k in ("业务码", "HTTP", "额度", "失败", "Error")):
+            return l[:max_len]
+    return lines[0][:max_len]
+
+
 # ---------------- Chromium Cookie 解密（与豆包客户端同源方案，仅 Windows） ----------------
 
 if sys.platform == "win32":
@@ -1183,8 +1203,7 @@ def cmd_generate(args):
             result = page.evaluate(build_generate_js(
                 args.prompt, args.ratio, args.resolution, args.model, args.transparent, args.enhance))
         except Exception as exc:
-            lines = [l for l in str(exc).strip().splitlines() if l.strip()]
-            err = (lines[-1] if lines else str(exc))[:400]
+            err = _err_line(exc)
             print("[generate] 失败：%s" % err, flush=True)
             kind = "quota" if is_quota_error(err) else "other"
             print("ERROR_KIND: %s" % kind, flush=True)
@@ -1244,8 +1263,7 @@ def cmd_refetch(args):
         try:
             result = page.evaluate(build_refetch_js(args.conversation, args.workspace))
         except Exception as exc:
-            lines = [l for l in str(exc).strip().splitlines() if l.strip()]
-            err = (lines[-1] if lines else str(exc))[:400]
+            err = _err_line(exc)
             print("[refetch] 失败：%s" % err, flush=True)
             print("ERROR_KIND: other", flush=True)
             print("RESULT_JSON: " + json.dumps({"ok": False, "error": err,
@@ -2114,9 +2132,8 @@ def main():
     except Exception as exc:
         # 启动类异常不再裸崩：GUI 日志只显示一堆英文 traceback 没法看，
         # 转成一行可读错误 + 统一退出码，方便上层判断失败原因
-        lines = [l for l in str(exc).strip().splitlines() if l.strip()]
         print("[错误] 执行 %s 失败：%s" % (
-            args.command, (lines[-1] if lines else str(exc))[:300]), flush=True)
+            args.command, _err_line(exc, 300)), flush=True)
         if "占用" in str(exc) or "another" in str(exc).lower():
             print("ERROR_KIND: browser_locked", flush=True)
         else:
