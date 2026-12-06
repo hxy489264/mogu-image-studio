@@ -2,15 +2,15 @@
 # 触发方式：
 #   1) GitHub 仓库页面 → Actions → Build macOS App → Run workflow（手动）
 #   2) 推送 v* 标签（如 git tag v1.0.1 && git push --tags）自动触发
-# 产物：Actions 运行页底部 Artifacts 下载 zip（内含 .app）：
-#   生图工坊-macOS.zip   Apple Silicon（M 系列芯片）原生
+# 产物：两个架构各一个 zip，放同一个 Release（tag agent-mac-*）：
+#   ShengtuStudio-Agent-macOS-arm64.zip   Apple Silicon（M1/M2/M3/M4）原生
+#   ShengtuStudio-Agent-macOS-x86_64.zip  Intel 芯片
 # 说明：
-#   - PyInstaller 不支持交叉打包，必须由 macOS runner 构建
-#   - GitHub 已退役 macos-13（Intel）与 macos-14 镜像，只能用 macos-latest
-#     （当前 = macos-15，Apple Silicon arm64），故不再提供 Intel 版
+#   - PyInstaller 不支持交叉打包，必须由对应架构的 macOS runner 构建
+#   - 闪退诊断：程序把启动日志写到 ~/Library/Application Support/生图工坊/startup.log
 #   - 未做 Apple 公证签名，客户首次打开右键 .app → 打开即可
 #   - 客户机已装 Chrome/Edge 则直接复用，否则首次自动下载 Chromium（仅一次）
-# 构建命令统一在 build_mac.sh，避免两处漂移。
+# 构建命令统一在 build_mac.sh，ARCH 环境变量决定产物后缀。
 
 name: Build macOS App
 
@@ -22,9 +22,15 @@ on:
 
 jobs:
   build-mac:
-    # arm64 容量紧张时改用 macos-15-intel（产物为 x86_64，
-    # Apple Silicon 经 Rosetta 2 也能运行）
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - name: 检出代码
@@ -35,12 +41,54 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 一键构建（build_mac.sh）
+      - name: 一键构建（build_mac.sh，ARCH=${{ matrix.arch }}）
         run: bash build_mac.sh
+        env:
+          ARCH: ${{ matrix.arch }}
+
+      - name: 产物改名带架构后缀
+        run: |
+          cd dist
+          mv "生图工坊-macOS.zip" "ShengtuStudio-Agent-macOS-${{ matrix.arch }}.zip"
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: 生图工坊-macOS
-          path: dist/生图工坊-macOS.zip
+          name: macos-${{ matrix.arch }}
+          path: dist/ShengtuStudio-Agent-macOS-${{ matrix.arch }}.zip
           retention-days: 30
+
+  release:
+    needs: build-mac
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 发布到 Release（tag 由 workflow 触发时间生成，已存在则更新）
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: agent-mac-latest
+          name: 生图工坊 · 代理版 macOS（双架构）
+          body: |
+            代理版 macOS 安装包（配置清空，首次运行自行填 Key）。
+            包含全部引擎修复 + TT Image 2.6 参数修复 + 闪退诊断日志。
+
+            **请按芯片选择：**
+            - Apple Silicon（M1/M2/M3/M4）→ ShengtuStudio-Agent-macOS-arm64.zip
+            - Intel 芯片 → ShengtuStudio-Agent-macOS-x86_64.zip
+
+            不确定芯片：点左上角苹果菜单 → 关于本机，看「芯片」一栏。
+
+            首次打开若提示「无法验证开发者」：右键 .app → 打开；
+            若仍打不开，终端执行 `xattr -cr /路径/生图工坊.app` 再双击。
+
+            若仍闪退：把 ~/Library/Application Support/生图工坊/startup.log 发给开发者。
+          files: dist/*.zip
+          draft: false
+          prerelease: false

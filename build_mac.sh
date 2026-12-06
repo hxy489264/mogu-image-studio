@@ -26,7 +26,11 @@ echo "[2/4] 安装依赖（pyinstaller / playwright / cryptography）..."
 python -m pip install --upgrade pip
 pip install pyinstaller playwright cryptography
 
-echo "[3/4] PyInstaller 打包（windowed .app）..."
+echo "[3/4] PyInstaller 打包（windowed .app，ARCH=${ARCH:-native}）..."
+# 强制目标架构：GitHub Actions 双架构矩阵构建时，确保产物位数与 runner 一致
+if [ -n "${ARCH:-}" ]; then
+  export ARCHFLAGS="-arch $ARCH"
+fi
 python -m PyInstaller --noconfirm --clean \
   --windowed --name "生图工坊" \
   --icon "assets/app_icon.icns" \

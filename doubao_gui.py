@@ -3960,7 +3960,45 @@ def launch_app(root):
     root.focus_force()
 
 
+def _diag_log_path():
+    """打包模式下的启动诊断日志路径（写用户数据目录，可读可写）。"""
+    try:
+        if app_paths.is_frozen():
+            return app_paths.data_dir() / "startup.log"
+    except Exception:
+        pass
+    return None
+
+
+def _diag_write(msg):
+    """追加一行诊断日志；任何失败都静默，绝不影响主程序。"""
+    try:
+        p = _diag_log_path()
+        if p:
+            with open(p, "a", encoding="utf-8") as f:
+                f.write(str(msg) + "\n")
+    except Exception:
+        pass
+
+
+def _diag_excepthook(etype, value, tb):
+    """未捕获异常兜底：写日志 + 弹窗（windowed 模式下唯一可见的错误提示）。"""
+    import traceback
+    text = "".join(traceback.format_exception(etype, value, tb))
+    _diag_write("=== 未捕获异常 %s ===\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+    try:
+        messagebox.showerror(
+            "启动失败",
+            "程序遇到错误：\n%s\n\n完整日志：%s" % (value, _diag_log_path()))
+    except Exception:
+        pass
+
+
 def main():
+    # 诊断：打包模式下记录启动过程与未捕获异常，客户闪退也能回传日志定位。
+    sys.excepthook = _diag_excepthook
+    _diag_write("=== 启动 v%s %s frozen=%s ===" % (
+        APP_VERSION, time.strftime("%Y-%m-%d %H:%M:%S"), app_paths.is_frozen()))
     # 无控制台运行（pythonw / 打包 --windowed）时 sys.stdout 可能为 None，
     # 兜底指向 devnull，避免任何 print 直接崩掉。
     if sys.stdout is None:
@@ -4665,22 +4703,56 @@ def main():
         root.mainloop()
         print("SELFTEST_OK")
         return
+    _diag_write("步骤1: ensure_styles_file")
     ensure_styles_file()
+    _diag_write("步骤2: 创建 Tk root")
     root = tk.Tk()
+    # Tk 回调里的异常被 Tk 自己吞掉，不走 sys.excepthook——显式接管，
+    # 否则 Splash 动画/登录回调一崩就是「图标跳一下就没了」且无任何提示。
+    root.report_callback_exception = _diag_excepthook
     root.withdraw()                      # 主窗先隐藏，动画+登录完成后再显示
 
     def enter_login():
         """按配置状态分流：开发者初始化 / 客户激活 / 日常登录。"""
-        if lm.needs_owner_init():
-            OwnerInitWindow(root, on_success=lambda: launch_app(root))
-        elif lm.needs_client_activate():
-            ClientActivateWindow(root, on_success=lambda: launch_app(root))
-        else:
-            LoginWindow(root, on_success=lambda: launch_app(root))
+        _diag_write("步骤3: enter_login")
+        try:
+            if lm.needs_owner_init():
+                OwnerInitWindow(root, on_success=lambda: launch_app(root))
+            elif lm.needs_client_activate():
+                ClientActivateWindow(root, on_success=lambda: launch_app(root))
+            else:
+                LoginWindow(root, on_success=lambda: launch_app(root))
+        except Exception:
+            _diag_excepthook(*sys.exc_info())
+            raise
 
-    Splash(root, on_done=enter_login)
-    root.mainloop()
+    try:
+        _diag_write("步骤4: 启动 Splash")
+        Splash(root, on_done=enter_login)
+        _diag_write("步骤5: mainloop")
+        root.mainloop()
+    except Exception:
+        _diag_excepthook(*sys.exc_info())
+        raise
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException:
+        # 连 main() 都没进去就崩（如模块导入期），此时 excepthook 尚未安装
+        import traceback
+        _text = "".join(traceback.format_exc())
+        try:
+            _p = app_paths.data_dir() / "startup.log"
+            with open(_p, "a", encoding="utf-8") as _f:
+                _f.write("=== 顶层崩溃 %s ===\n%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), _text))
+        except Exception:
+            pass
+        try:
+            messagebox.showerror("启动失败", str(_text)[-800:])
+        except Exception:
+            pass
+        raise
