@@ -1056,6 +1056,46 @@ def build_enhance_js(conversation, workspace, item):
     return js.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
 
 
+def build_refetch_js(conversation, workspace):
+    """读取画布工作区里全部已完成图片节点（按时间倒序）。
+
+    用途：生成流程卡在「生成中」但图片实际已在云端画布完成时，
+    不重新提交（不消耗额度）直接把图抓回来下载。
+    画布里暂时没有已完成图片时每 3 秒重查一次，最多等 60 秒。
+    """
+    cfg = {"conversation": conversation, "workspace": workspace}
+    js = ("async () => {\n  const CFG = __CFG__;\n"
+          + _JS_COMMON
+          + """
+  const cid = CFG.conversation, ws = CFG.workspace;
+  let imgs = [];
+  for (let round = 0; round < 20; round++) {
+    const d = await post('/creativity/canvas_workspace/doc/get',
+      {conversation_id: cid, canvas_workspace_id: ws});
+    const doc = (d.snapshot && d.snapshot.doc) || {};
+    let items = doc.items || {};
+    const arr = Array.isArray(items) ? items : Object.values(items);
+    imgs = [];
+    for (const it of arr) {
+      const a = (it && it.asset) || {};
+      if (a.status !== 2) continue;          // 只取已完成节点
+      const ii = a.image_info || {};
+      const url = pickUrl(ii.image_ori_raw) || pickUrl(ii.image_ori)
+        || pickUrl(ii.image_preview) || pickUrl(ii.image_thumb);
+      if (!url) continue;
+      imgs.push({item_id: it.id || '', url,
+                 order: Number(it.created_at) || Number(a.created_at)
+                        || Number(it.version) || 0});
+    }
+    if (imgs.length) break;
+    await sleep(3000);   // 图片可能仍在服务端生成，稍等再查
+  }
+  imgs.sort((x, y) => y.order - x.order);   // 最新在前
+  return {ok: true, count: imgs.length, images: imgs.slice(0, 8)};
+}""")
+    return js.replace("__CFG__", json.dumps(cfg, ensure_ascii=False))
+
+
 _NAME_MAX = 60   # Windows 文件名上限 255 字符，留足序号/路径余量，截断保可读
 
 
@@ -1179,6 +1219,73 @@ def cmd_generate(args):
             sys.exit(5)
     finally:
         # 复用在线浏览器时绝不能 close 整个 context（会把常驻浏览器关掉）
+        if not reused:
+            ctx.close()
+        pw.stop()
+
+
+def cmd_refetch(args):
+    """从画布重新获取已生成的图片（生成卡死后救回，不消耗额度）。"""
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    account = getattr(args, "account", None) or "默认"
+    pf = account_dir(args.account)
+    pw, ctx, reused = acquire_browser(headless=False, profile=pf)
+    try:
+        if not logged_in(ctx):
+            print("[refetch] 账号「%s」未登录，请先登录" % account, flush=True)
+            print("ERROR_KIND: not_logged_in", flush=True)
+            sys.exit(2)
+        page = ensure_page(ctx)
+        goto_chat(page, log=print)
+        page.wait_for_timeout(2500)
+        print("[refetch] 会话=%s 画布=%s 正在读取画布节点（无图时最多等 60 秒）…" %
+              (args.conversation, args.workspace), flush=True)
+        try:
+            result = page.evaluate(build_refetch_js(args.conversation, args.workspace))
+        except Exception as exc:
+            lines = [l for l in str(exc).strip().splitlines() if l.strip()]
+            err = (lines[-1] if lines else str(exc))[:400]
+            print("[refetch] 失败：%s" % err, flush=True)
+            print("ERROR_KIND: other", flush=True)
+            print("RESULT_JSON: " + json.dumps({"ok": False, "error": err,
+                                                "account": account}, ensure_ascii=False), flush=True)
+            sys.exit(3)
+        if not result or not result.get("ok"):
+            err = json.dumps(result, ensure_ascii=False)
+            print("[refetch] 失败：%s" % err, flush=True)
+            print("ERROR_KIND: other", flush=True)
+            print("RESULT_JSON: " + json.dumps({"ok": False, "error": err,
+                                                "account": account}, ensure_ascii=False), flush=True)
+            sys.exit(3)
+        imgs = result.get("images") or []
+        if not imgs:
+            print("[refetch] 画布里没有已完成的图片节点（任务可能未提交成功）", flush=True)
+            print("RESULT_JSON: " + json.dumps(
+                {"ok": False, "error": "画布里没有已完成的图片",
+                 "account": account}, ensure_ascii=False), flush=True)
+            sys.exit(4)
+        n = max(1, int(args.count or 1))
+        print("[refetch] 画布共 %d 张已完成图片，下载最新 %d 张" %
+              (len(imgs), min(len(imgs), n)), flush=True)
+        base = (_safe_stem(args.name or args.stem)
+                or ("refetch-%s" % time.strftime("%Y%m%d-%H%M%S")))
+        files = []
+        for img in imgs[:n]:
+            try:
+                f, size = download_image(img["url"], out_dir, base)
+            except Exception as exc:
+                print("[result] 图片下载失败：%s" % exc, flush=True)
+                continue
+            files.append(str(f))
+            print("[result] 重新获取：%s（%s）" % (
+                f, "×".join(map(str, size)) if size else "未知格式"), flush=True)
+        summary = {"ok": bool(files), "files": files, "account": account,
+                   "refetch": True}
+        print("RESULT_JSON: " + json.dumps(summary, ensure_ascii=False), flush=True)
+        if not files:
+            sys.exit(4)
+    finally:
         if not reused:
             ctx.close()
         pw.stop()
@@ -1578,16 +1685,23 @@ def wait_captcha_clear(page, seconds=180, log=None):
 
 
 def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
-                   account="", log=None, headless=False):
+                   account="", log=None, headless=False,
+                   cancel_check=None, regrab=False):
     """在给定浏览器上下文里执行一次豆包智能识别（常驻浏览器复用入口）。
 
     返回 (parsed_fields, last_text, err_kind)。
     err_kind: "" 成功 / not_logged_in / no_input / login_recovered /
-              empty_fields / parse_empty / captcha（人机验证未完成）
+              empty_fields / parse_empty / captcha（人机验证未完成）/
+              cancelled（用户取消）
     specs: [(key,label,default),...] 或 None
     headless: 调用方浏览器是否无窗口——无窗口下验证弹层无法操作，
               检测到验证立即返回 captcha（由调用方切出可见窗口重试）；
               可见窗口下检测到验证就地等待用户完成点选。
+    cancel_check: 无参回调，返回 True 时尽快中止并返回 cancelled
+                  （在等待回复的每轮轮询里检查，用于 GUI 取消按钮）。
+    regrab: 重新获取模式——不发送指令，直接抓取当前页面上模型的
+            上一条回复并解析（指令已发出但回复卡住/解析失败时用，
+            避免重发指令造成连发）。
     """
     import ai_extract as ax
 
@@ -1611,6 +1725,9 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
             return {}, "", "captcha"
         if not wait_captcha_clear(page, log=_log):
             return {}, "", "captcha"
+    if cancel_check is not None and cancel_check():
+        _log("[AI] 已取消（用户请求）")
+        return {}, "", "cancelled"
     # 定位输入框
     box = None
     sel = ""
@@ -1622,7 +1739,8 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
                 break
         except Exception:
             continue
-    if box is None:
+    if box is None and not regrab:
+        # 重新获取模式不需要输入框（不发送指令），缺输入框不算致命
         _log("[AI] 未找到聊天输入框（豆包界面可能改版）")
         return {}, "", "no_input"
     _log("[AI] 账号=%s 输入框=%s 正在发送提取指令…" % (account or "默认", sel))
@@ -1692,38 +1810,45 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
         except Exception:
             pass
 
-    page.keyboard.press("Enter")
-    page.wait_for_timeout(1500)
-    sent = _sent_confirmed()
-    for _try in range(3):
-        if sent:
-            break
-        _click_send()
+    if not regrab:
+        page.keyboard.press("Enter")
         page.wait_for_timeout(1500)
         sent = _sent_confirmed()
-    if not sent:
-        # 补发仍无消息出现 → 清空输入框重新粘贴发送一次
-        _log("[AI] ⚠ 指令疑似未发送（聊天里没出现指令）→ 清空后重发一次…")
-        try:
-            box.click()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Delete")
-            page.evaluate("(t) => navigator.clipboard.writeText(t)", prompt)
-            box.click()
-            page.keyboard.press("Control+V")
-            page.wait_for_timeout(600)
-            page.keyboard.press("Enter")
-            page.wait_for_timeout(1800)
-        except Exception:
-            pass
-        sent = _sent_confirmed()
-        if not sent:
+        for _try in range(3):
+            if sent:
+                break
             _click_send()
-            page.wait_for_timeout(1800)
+            page.wait_for_timeout(1500)
             sent = _sent_confirmed()
-    if not sent:
-        _log("[AI] ✗ 指令多次尝试仍未出现在聊天消息流中")
-        return {}, "", "send_failed"
+        if not sent:
+            # 补发仍无消息出现 → 清空输入框重新粘贴发送一次
+            _log("[AI] ⚠ 指令疑似未发送（聊天里没出现指令）→ 清空后重发一次…")
+            try:
+                box.click()
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Delete")
+                page.evaluate("(t) => navigator.clipboard.writeText(t)", prompt)
+                box.click()
+                page.keyboard.press("Control+V")
+                page.wait_for_timeout(600)
+                page.keyboard.press("Enter")
+                page.wait_for_timeout(1800)
+            except Exception:
+                pass
+            sent = _sent_confirmed()
+            if not sent:
+                _click_send()
+                page.wait_for_timeout(1800)
+                sent = _sent_confirmed()
+        if not sent:
+            _log("[AI] ✗ 指令多次尝试仍未出现在聊天消息流中")
+            return {}, "", "send_failed"
+    else:
+        _log("[AI] 重新获取模式：不重发指令，直接抓取上一条回复（最长等 %d 秒）…"
+             % max(30, int(timeout or 120)))
+        if cancel_check is not None and cancel_check():
+            _log("[AI] 已取消（用户请求）")
+            return {}, "", "cancelled"
 
     # 轮询抓回复：只解析发送后的新增文本；「停止生成」按钮在 → 还在流式输出
     deadline = time.time() + max(30, int(timeout or 120))
@@ -1731,6 +1856,9 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
     stable_rounds = 0
     prev_len = 0
     while time.time() < deadline:
+        if cancel_check is not None and cancel_check():
+            _log("[AI] 已取消（用户请求）")
+            return {}, last_text, "cancelled"
         page.wait_for_timeout(2000)
         # 豆包风控人机验证：发送指令后才弹出。后台模式看不见 → 立即返回
         # 由调用方切出可见窗口；可见窗口就地等待用户完成点选。
@@ -1944,6 +2072,14 @@ def main():
     enh.add_argument("--account", default=None, help="账号名")
     enh.add_argument("--headless", action="store_true")
 
+    rf = sub.add_parser("refetch", help="从画布重新获取已生成但未下载的图片（不消耗额度）")
+    rf.add_argument("--conversation", required=True, help="会话 ID")
+    rf.add_argument("--workspace", required=True, help="画布工作区 ID（cws_ 开头）")
+    rf.add_argument("--name", default=None, help="图片命名（同名自动加序号）")
+    rf.add_argument("--stem", default=None, help="输出文件名前缀")
+    rf.add_argument("--count", default="1", help="下载最新几张（默认 1）")
+    rf.add_argument("--account", default=None, help="账号名")
+
     snap = sub.add_parser("snap", help="截取当前浏览器画面")
     snap.add_argument("--out", default=str(ROOT / "shot.png"))
     click = sub.add_parser("click", help="按屏幕坐标点击")
@@ -1969,7 +2105,8 @@ def main():
         args.resolution = None
     try:
         {"login": cmd_login, "capture": cmd_capture, "cookieinfo": cmd_cookieinfo,
-         "generate": cmd_generate, "enhance": cmd_enhance, "snap": cmd_snap,
+         "generate": cmd_generate, "enhance": cmd_enhance, "refetch": cmd_refetch,
+         "snap": cmd_snap,
          "click": cmd_click, "type": cmd_type, "key": cmd_key, "eval": cmd_eval,
          "aiextract": cmd_aiextract}[args.command](args)
     except SystemExit:
