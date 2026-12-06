@@ -1309,6 +1309,116 @@ def cmd_refetch(args):
         pw.stop()
 
 
+def cmd_agnes(args):
+    """Agnes AI API 生图（文生图，不依赖豆包/浏览器/登录态）。
+
+    Key 等配置从环境变量读取（GUI 传入，不落命令行）：
+      AGNES_API_KEY / AGNES_BASE_URL / AGNES_MODEL / AGNES_SIZE
+    输出协议与 generate 相同：RESULT_JSON + ERROR_KIND，供 GUI 解析。
+    """
+    import urllib.request
+    import urllib.error
+
+    api_key = os.environ.get("AGNES_API_KEY", "").strip()
+    if not api_key:
+        print("[agnes] 失败：未配置 Agnes API Key（点「⚙ 模型设置」填写）", flush=True)
+        print("ERROR_KIND: no_key", flush=True)
+        print("RESULT_JSON: " + json.dumps(
+            {"ok": False, "error": "未配置 Agnes API Key"}, ensure_ascii=False), flush=True)
+        sys.exit(3)
+    base = (os.environ.get("AGNES_BASE_URL", "").strip()
+            or "https://apihub.agnes-ai.com/v1").rstrip("/")
+    model = os.environ.get("AGNES_MODEL", "").strip() or "agnes-image-2.1-flash"
+    size = os.environ.get("AGNES_SIZE", "").strip() or "2K"
+    ratio = args.ratio
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    print("[agnes] 引擎=Agnes AI | 模型=%s | 档位=%s | 画幅=%s" % (model, size, ratio),
+          flush=True)
+    print("[agnes] 正在提交…", flush=True)
+    payload = {"model": model, "prompt": args.prompt, "size": size,
+               "extra_body": {"response_format": "url"}}
+    if ratio:
+        payload["ratio"] = ratio
+    req = urllib.request.Request(
+        base + "/images/generations",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key,
+                 "Content-Type": "application/json"},
+        method="POST")
+    data0 = None
+    try:
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=360) as resp:
+                    resp_data = json.loads(resp.read().decode("utf-8"))
+                items = resp_data.get("data") or []
+                if not items:
+                    raise RuntimeError("响应无 data 字段")
+                data0 = items[0]
+                break
+            except urllib.error.HTTPError as e:
+                body = e.read().decode(errors="replace")
+                msg = _err_line(body or ("HTTP %d" % e.code))
+                if e.code == 429 and attempt < 2:
+                    wait = 30 * (attempt + 1)
+                    print("[agnes] 限流（429），%ds 后重试…" % wait, flush=True)
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError("HTTP %d：%s" % (e.code, msg))
+            except Exception as exc:
+                if attempt < 2:
+                    print("[agnes] 请求异常：%s，30s 后重试…" % exc, flush=True)
+                    time.sleep(30)
+                    continue
+                raise
+        if data0 is None:
+            raise RuntimeError("重试耗尽，仍未拿到结果")
+    except Exception as exc:
+        err = _err_line(exc)
+        kind = ("auth" if re.search(r"401|403|api key|密钥|key", err, re.I)
+                else ("quota" if is_quota_error(err) else "other"))
+        print("[agnes] 失败：%s" % err, flush=True)
+        print("ERROR_KIND: %s" % kind, flush=True)
+        print("RESULT_JSON: " + json.dumps(
+            {"ok": False, "error": err, "error_kind": kind}, ensure_ascii=False),
+            flush=True)
+        sys.exit(3)
+
+    url = data0.get("url") or ""
+    b64 = data0.get("b64_json") or ""
+    print("[agnes] 已受理：模型=%s 出图完成（耗时约 10-30s）" % model, flush=True)
+    print("[agnes] 图片已生成，开始下载…", flush=True)
+    print("[result] 下载中", flush=True)
+    files = []
+    stem = args.name or args.stem or time.strftime("agnes-%Y%m%d-%H%M%S")
+    try:
+        if url:
+            f, sz = download_image(url, out_dir, stem)
+        elif b64:
+            import base64 as _b64
+            out = out_dir / (str(stem) + ".png")
+            n = 2
+            while out.exists():
+                out = out_dir / ("%s-%d.png" % (stem, n))
+                n += 1
+            out.write_bytes(_b64.b64decode(b64))
+            f, sz = out, None
+        else:
+            raise RuntimeError("响应里既没有 url 也没有 b64_json")
+        files.append(str(f))
+        print("[result] 生成：%s（%s）" % (
+            f, "×".join(map(str, sz)) if sz else "未知格式"), flush=True)
+    except Exception as exc:
+        print("[agnes] 下载失败：%s" % _err_line(exc), flush=True)
+    print("RESULT_JSON: " + json.dumps(
+        {"ok": bool(files), "files": files, "engine": "agnes"},
+        ensure_ascii=False), flush=True)
+    if not files:
+        sys.exit(4)
+
+
 def acquire_browser(headless=False, profile=None):
     """优先复用已运行的浏览器（capture/驱动模式），否则新开持久化实例。
 
@@ -2090,6 +2200,13 @@ def main():
     enh.add_argument("--account", default=None, help="账号名")
     enh.add_argument("--headless", action="store_true")
 
+    ag = sub.add_parser("agnes", help="Agnes AI API 生图（免豆包登录，Key 计费）")
+    ag.add_argument("--prompt", required=True, help="提示词")
+    ag.add_argument("--ratio", default="16:9",
+                    help="画幅：16:9 9:16 1:1 4:3 3:4 3:2 2:3（默认 16:9）")
+    ag.add_argument("--name", default=None, help="输出文件命名")
+    ag.add_argument("--stem", default=None, help="输出文件基础名（批量序号）")
+
     rf = sub.add_parser("refetch", help="从画布重新获取已生成但未下载的图片（不消耗额度）")
     rf.add_argument("--conversation", required=True, help="会话 ID")
     rf.add_argument("--workspace", required=True, help="画布工作区 ID（cws_ 开头）")
@@ -2126,7 +2243,7 @@ def main():
          "generate": cmd_generate, "enhance": cmd_enhance, "refetch": cmd_refetch,
          "snap": cmd_snap,
          "click": cmd_click, "type": cmd_type, "key": cmd_key, "eval": cmd_eval,
-         "aiextract": cmd_aiextract}[args.command](args)
+         "aiextract": cmd_aiextract, "agnes": cmd_agnes}[args.command](args)
     except SystemExit:
         raise
     except Exception as exc:

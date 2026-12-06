@@ -1085,6 +1085,126 @@ class AdminPanel(tk.Toplevel):
         super().destroy()
 
 
+# ---------------- 生图引擎设置 ----------------
+
+# 引擎配置存 config.json；Key 用与密令相同的混淆存储（防肩窥，非加密）
+ENGINE_LABELS = [("doubao", "豆包画布 · Seedream（扫码登录，免费额度）"),
+                 ("agnes", "Agnes AI API（Key 计费，免登录）")]
+AGNES_SIZE_TIERS = ["1K", "2K", "3K", "4K"]
+
+
+def load_engine_cfg() -> dict:
+    """读取引擎配置（config.json 的 engine/agnes_* 键），缺省回落豆包。"""
+    cfg = load_config()
+    engine = str(cfg.get("engine") or "doubao").strip().lower()
+    if engine not in ("doubao", "agnes"):
+        engine = "doubao"
+    return {
+        "engine": engine,
+        "api_key": _passcode_decode(cfg.get("agnes_api_key") or ""),
+        "base_url": str(cfg.get("agnes_base_url") or "").strip()
+                    or "https://apihub.agnes-ai.com/v1",
+        "model": str(cfg.get("agnes_model") or "").strip()
+                 or "agnes-image-2.1-flash",
+        "size": str(cfg.get("agnes_size") or "2K").strip().upper(),
+    }
+
+
+def save_engine_cfg(ec: dict):
+    cfg = load_config()
+    cfg["engine"] = ec.get("engine") or "doubao"
+    cfg["agnes_api_key"] = _passcode_encode(ec.get("api_key") or "")
+    cfg["agnes_base_url"] = (ec.get("base_url") or "").strip()
+    cfg["agnes_model"] = (ec.get("model") or "").strip()
+    cfg["agnes_size"] = (ec.get("size") or "2K").strip().upper()
+    save_config(cfg)
+
+
+class EngineSettingsDialog(tk.Toplevel):
+    """⚙ 模型设置：选择生图引擎、配置 Agnes API Key/模型/档位。"""
+
+    def __init__(self, master, on_saved):
+        super().__init__(master)
+        self.title("⚙ 模型设置")
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self._on_saved = on_saved
+        ec = load_engine_cfg()
+        self.configure(bg="#f6efdf")
+        box = tk.Frame(self, bg="#f6efdf", padx=18, pady=14)
+        box.pack(fill="both", expand=True)
+
+        def _label(text):
+            tk.Label(box, text=text, font=(_UI_FONT, 9, "bold"),
+                     fg="#6e5338", bg="#f6efdf").pack(anchor="w", pady=(10, 2))
+
+        _label("生图引擎")
+        self.engine_cb = ttk.Combobox(
+            box, values=[lbl for _k, lbl in ENGINE_LABELS],
+            state="readonly", width=44, font=(_UI_FONT, 9))
+        self.engine_cb.current(next(
+            (i for i, (k, _l) in enumerate(ENGINE_LABELS) if k == ec["engine"]), 0))
+        self.engine_cb.pack(fill="x")
+
+        tk.Label(box, text="—— Agnes AI API（platform.agnes-ai.com 注册获取 Key，"
+                           "邮箱即可不绑卡）——", font=(_UI_FONT, 8),
+                 fg="#8a7a62", bg="#f6efdf", wraplength=380,
+                 justify="left").pack(anchor="w", pady=(12, 0))
+        _label("API Key")
+        self.key_e = tk.Entry(box, show="*", width=44, font=(_UI_FONT, 10),
+                              relief="flat", bg="#fffef9", fg="#55432e",
+                              highlightthickness=1, highlightbackground="#dccbaa")
+        self.key_e.insert(0, ec["api_key"])
+        self.key_e.pack(fill="x", ipady=4)
+        _label("API 地址（国际站默认，中国站改为 https://api.agnes-ai.cn/v1）")
+        self.url_e = tk.Entry(box, width=44, font=(_UI_FONT, 10),
+                              relief="flat", bg="#fffef9", fg="#55432e",
+                              highlightthickness=1, highlightbackground="#dccbaa")
+        self.url_e.insert(0, ec["base_url"])
+        self.url_e.pack(fill="x", ipady=4)
+        _label("模型 ID")
+        self.model_e = tk.Entry(box, width=44, font=(_UI_FONT, 10),
+                                relief="flat", bg="#fffef9", fg="#55432e",
+                                highlightthickness=1, highlightbackground="#dccbaa")
+        self.model_e.insert(0, ec["model"])
+        self.model_e.pack(fill="x", ipady=4)
+        _label("输出档位")
+        self.size_cb = ttk.Combobox(box, values=AGNES_SIZE_TIERS,
+                                    state="readonly", width=8, font=(_UI_FONT, 9))
+        self.size_cb.set(ec["size"] if ec["size"] in AGNES_SIZE_TIERS else "2K")
+        self.size_cb.pack(anchor="w")
+
+        self.msg = tk.Label(box, text="", font=(_UI_FONT, 9), fg="#c9524f",
+                            bg="#f6efdf", anchor="w", wraplength=380)
+        self.msg.pack(fill="x", pady=(10, 0))
+        row = tk.Frame(box, bg="#f6efdf")
+        row.pack(fill="x", pady=(14, 0))
+        tk.Button(row, text="保存", command=self._save,
+                  bg="#6f9455", fg="white", activebackground="#4f7040",
+                  activeforeground="white", relief="flat",
+                  font=(_UI_FONT, 10, "bold"), padx=16, pady=5).pack(side="left")
+        tk.Button(row, text="取消", command=self.destroy,
+                  bg="#faf6e8", fg="#6e5338", activebackground="#f0e6cd",
+                  activeforeground="#6e5338", relief="flat",
+                  font=(_UI_FONT, 10), padx=14, pady=5).pack(side="left", padx=(8, 0))
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def _save(self):
+        engine = ENGINE_LABELS[self.engine_cb.current()][0]
+        ec = {"engine": engine, "api_key": self.key_e.get().strip(),
+              "base_url": self.url_e.get().strip(), "model": self.model_e.get().strip(),
+              "size": self.size_cb.get()}
+        if engine == "agnes" and not ec["api_key"]:
+            self.msg.configure(text="选择 Agnes 引擎必须填写 API Key"
+                                    "（platform.agnes-ai.com 注册获取）")
+            return
+        save_engine_cfg(ec)
+        self.destroy()
+        if self._on_saved:
+            self._on_saved(engine)
+
+
 class App:
     # —— 采蘑菇小女孩 · 水彩童话风主题 ——
     BG_WIN = "#f6efdf"      # 窗口奶油米
@@ -1586,6 +1706,10 @@ class App:
         self.output_entry.bind("<FocusOut>", lambda _e: self.apply_output_dir())
         ttk.Button(outrow, text="浏览…", width=7,
                    command=self.choose_output_dir).pack(side="left")
+        self.btn_engine = ttk.Button(outrow, text="⚙ 模型设置", width=11,
+                                     command=self.open_engine_settings)
+        self.btn_engine.pack(side="left", padx=(8, 0))
+        self._refresh_engine_button()
 
         # 按钮行
         btns = ttk.Frame(right)
@@ -2774,6 +2898,24 @@ class App:
             self.q.put(("line", "[账号] 检查失败：%s\n" % exc))
 
     # ---------------- 生成 ----------------
+    # ---------------- 生图引擎设置 ----------------
+    def _engine(self) -> str:
+        return load_engine_cfg()["engine"]
+
+    def _refresh_engine_button(self):
+        eng = self._engine()
+        short = "豆包" if eng == "doubao" else "Agnes"
+        try:
+            self.btn_engine.configure(text="⚙ 模型设置（%s）" % short)
+        except Exception:
+            pass
+
+    def open_engine_settings(self):
+        EngineSettingsDialog(self.root, on_saved=lambda _eng: (
+            self._refresh_engine_button(),
+            self.log_write("[设置] 生图引擎已切换为「%s」\n" % (
+                "豆包画布" if _eng == "doubao" else "Agnes AI API"))))
+
     def start(self):
         if self.running:
             return
@@ -2817,11 +2959,24 @@ class App:
                       "name": (("%s-%02d" % (name_base, i + 1)) if count > 1 else name_base)
                       if name_base else None}
                      for i in range(count)]
+        engine = self._engine()
+        agnes_cfg = load_engine_cfg()
+        if engine == "agnes" and not agnes_cfg["api_key"]:
+            messagebox.showwarning(
+                "模型设置",
+                "已选择 Agnes AI 引擎但未配置 API Key。\n\n"
+                "点「⚙ 模型设置」填写 Key（platform.agnes-ai.com 注册获取）。",
+                parent=self.root)
+            return
         opts = {"tasks": tasks, "ratio": self.ratio.get(),
                 "enhance": bool(self.enhance.get()), "transparent": bool(self.transparent.get()),
+                "engine": engine,
                 "account": self.account_cb.get() or "默认",
                 "auto_switch": bool(self.auto_switch.get()),
                 "silent": bool(self.silent.get())}
+        if engine == "agnes" and (opts["enhance"] or opts["transparent"]):
+            opts["enhance"] = opts["transparent"] = False
+            self.log_write("[设置] Agnes 引擎暂不支持「变清晰/透明背景」，本次已自动忽略\n")
         self.running = True
         self._cancel_gen = False
         self.go.configure(state="disabled")
@@ -2831,10 +2986,11 @@ class App:
         except Exception:
             pass
         style_note = ("风格：" + self.current_style["name"]) if (self.current_style and self.use_style.get()) else "无风格前缀"
+        eng_note = "Agnes AI" if engine == "agnes" else "豆包画布"
         self.status.configure(text="生成中…（%s）" % style_note, foreground="#a15c00")
-        self.q.put(("line", "[风格] %s | 画幅 %s | 变清晰 %s | 任务数 %d | 命名 %s | 账号 %s | %s\n" % (
-            style_note, opts["ratio"], "开" if opts["enhance"] else "关", len(tasks),
-            name_base or "时间戳", opts["account"],
+        self.q.put(("line", "[引擎] %s | %s | 画幅 %s | 变清晰 %s | 任务数 %d | 命名 %s | %s\n" % (
+            eng_note, style_note, opts["ratio"], "开" if opts["enhance"] else "关", len(tasks),
+            name_base or "时间戳",
             "后台静默" if opts["silent"] else "前台窗口")))
         self.q.put(("line", "[保存位置] %s\n" % self.output_dir))
         threading.Thread(target=self._worker, args=(opts,), daemon=True).start()
@@ -2842,20 +2998,35 @@ class App:
     def _run_generate(self, task, opts, account, ti=1, total=1):
         """跑单次 generate 子进程。返回 (exit_code, result_json, error_kind)。"""
         self.q.put(("phase", (ti, total, "submit")))
-        cmd = worker_cmd(["--output", str(self.output_dir),
-                          "generate", "--prompt", task["prompt"], "--ratio", opts["ratio"],
-                          "--account", ("" if account == "默认" else account)])
-        if opts.get("silent"):
-            cmd.append("--headless")
-        if opts["enhance"]:
-            cmd.append("--enhance")
-        if opts["transparent"]:
-            cmd.append("--transparent")
-        if task.get("stem"):
-            cmd += ["--stem", task["stem"]]
-        if task.get("name"):
-            cmd += ["--name", task["name"]]
         env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        if opts.get("engine") == "agnes":
+            # Agnes API 直连：不需要豆包浏览器/登录态，Key 经环境变量传给 worker
+            ec = load_engine_cfg()
+            cmd = worker_cmd(["--output", str(self.output_dir),
+                              "agnes", "--prompt", task["prompt"],
+                              "--ratio", opts["ratio"]])
+            if task.get("stem"):
+                cmd += ["--stem", task["stem"]]
+            if task.get("name"):
+                cmd += ["--name", task["name"]]
+            env.update(AGNES_API_KEY=ec["api_key"],
+                       AGNES_BASE_URL=ec["base_url"],
+                       AGNES_MODEL=ec["model"],
+                       AGNES_SIZE=ec["size"])
+        else:
+            cmd = worker_cmd(["--output", str(self.output_dir),
+                              "generate", "--prompt", task["prompt"], "--ratio", opts["ratio"],
+                              "--account", ("" if account == "默认" else account)])
+            if opts.get("silent"):
+                cmd.append("--headless")
+            if opts["enhance"]:
+                cmd.append("--enhance")
+            if opts["transparent"]:
+                cmd.append("--transparent")
+            if task.get("stem"):
+                cmd += ["--stem", task["stem"]]
+            if task.get("name"):
+                cmd += ["--name", task["name"]]
         result, error_kind = None, ""
         try:
             proc = subprocess.Popen(cmd, creationflags=POPEN_FLAGS,
@@ -3136,6 +3307,13 @@ class App:
                 elif error_kind == "not_logged_in":
                     self.q.put(("line", "[账号] 「%s」未登录：请点「重新登录」扫码后重试，"
                                 "或换一个账号\n" % account))
+                elif error_kind == "no_key":
+                    self.q.put(("line", "[设置] Agnes 引擎未配置 API Key："
+                                "点「⚙ 模型设置」填写 Key 后重试\n"))
+                elif error_kind == "auth":
+                    self.q.put(("line", "[设置] Agnes API Key 无效或已过期（401/403）："
+                                "到 platform.agnes-ai.com 控制台重新生成 Key，"
+                                "点「⚙ 模型设置」更新\n"))
                 self.q.put(("line", "[失败] 任务 %d/%d 未成功（退出码 %s，详见上方日志）\n" % (i, total, code)))
                 break
         self.q.put(("phase", (total, total, "done")))
@@ -3448,6 +3626,22 @@ def main():
         app._ai_busy_groups.discard("场景")
         app._apply_ai_fields({}, "cancelled", "", 1, "", "场景", "s")
         assert "场景" not in app._ai_busy_groups   # 取消后忙态已复位
+        # 引擎设置：Agnes 配置存取往返 + 按钮文案 + webgen agnes 子命令在位
+        _ec_backup = load_engine_cfg()
+        try:
+            save_engine_cfg({"engine": "agnes", "api_key": "sk-test-123",
+                             "base_url": "https://api.agnes-ai.cn/v1",
+                             "model": "agnes-image-2.0-flash", "size": "4K"})
+            ec = load_engine_cfg()
+            assert ec["engine"] == "agnes" and ec["api_key"] == "sk-test-123"
+            assert ec["base_url"] == "https://api.agnes-ai.cn/v1"
+            assert ec["model"] == "agnes-image-2.0-flash" and ec["size"] == "4K"
+            app._refresh_engine_button()
+            assert "（Agnes）" in app.btn_engine.cget("text")
+        finally:
+            save_engine_cfg(_ec_backup)   # 还原真实配置
+        assert app._engine() in ("doubao", "agnes")
+        assert callable(wg.cmd_agnes) and callable(EngineSettingsDialog)
         app._last_gen = ("conv-1", "cws_1", "测试命名")
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
