@@ -1121,6 +1121,11 @@ class App:
             pass
         self.q = queue.Queue()
         self._ai_busy_groups = set()   # 正在识别的板块（各板块按钮互不干涉）
+        self._ai_cancel_set = set()    # 用户请求取消识别的板块
+        self._ai_last_job = {}         # group -> 最近一次识别任务参数（「🔄 重取」复用）
+        self._gen_proc = None          # 当前生图子进程（⏹ 取消用）
+        self._cancel_gen = False       # 用户请求取消生图
+        self._last_gen = None          # (会话ID, 画布ID, 命名) 最近一次生成（🔄 重新获取用）
         # AI 常驻识别线程：playwright 对象绑定创建线程，所有 AI 浏览器操作
         # 都在 _ai_loop 里执行；浏览器常驻，每个对话账号只开一次、登录一次
         self._ai_q = queue.Queue()
@@ -1435,6 +1440,12 @@ class App:
             clr = ttk.Button(grow, text="🗑 清除", width=7,
                              command=lambda g=gname: self.clear_box(g))
             clr.pack(side="left", padx=(6, 0))
+            stop = ttk.Button(grow, text="⏹ 取消", width=6, state="disabled",
+                              command=lambda g=gname: self.ai_cancel(g))
+            stop.pack(side="left", padx=(4, 0))
+            regrab = ttk.Button(grow, text="🔄 重取", width=7,
+                                command=lambda g=gname: self.ai_regrab(g))
+            regrab.pack(side="left", padx=(4, 0))
             stat = ttk.Label(grow, text="", style="Panel.Soft.TLabel")
             stat.pack(side="left", padx=(8, 0))
             txt = tk.Text(gbox, height=3, font=(_UI_FONT, 9), wrap="word",
@@ -1456,6 +1467,7 @@ class App:
             name_e.bind("<Return>", lambda _e, g=gname: self._reassemble_box(g))
             name_e.bind("<FocusOut>", lambda _e, g=gname: self._reassemble_box(g))
             self.box_widgets[gname] = {"tpl": tpl_cb, "btn": btn, "clr": clr,
+                                       "stop": stop, "re": regrab,
                                        "stat": stat, "src": txt, "name": name_e}
             tpl_cb.bind("<<ComboboxSelected>>",
                         lambda _e, g=gname: self._on_box_tpl_change(g))
@@ -1581,6 +1593,12 @@ class App:
         self.go = ttk.Button(btns, text="🍄 开始生成", style="Accent.TButton",
                              command=self.start)
         self.go.pack(side="left")
+        self.btn_cancel = ttk.Button(btns, text="⏹ 取消", state="disabled",
+                                     command=self.cancel_gen)
+        self.btn_cancel.pack(side="left", padx=(8, 0))
+        self.btn_refetch = ttk.Button(btns, text="🔄 重新获取", state="disabled",
+                                      command=self.refetch_gen)
+        self.btn_refetch.pack(side="left", padx=(8, 0))
         # 后台静默已取消：生图直接复用在线浏览器（可见窗口）
         self.silent = tk.BooleanVar(value=False)
         ttk.Button(btns, text="打开保存位置", command=self.open_folder).pack(side="right")
@@ -2005,8 +2023,15 @@ class App:
         prompt = ax.build_prompt(text, specs, tpl_label, example=example)
         queued = bool(self._ai_busy_groups)   # 其他板块正在识别 → 本板块排队
         self._ai_busy_groups.add(group)
+        self._ai_cancel_set.discard(group)
+        self._ai_last_job[group] = {
+            "prompt": prompt, "specs": list(specs), "min_fields": min_fields,
+            "account": account, "src": text,
+            "headless": bool(self.ai_headless.get()), "shared": shared}
         try:
             box["btn"].configure(state="disabled")   # 只禁用本板块按钮
+            box["stop"].configure(state="normal")
+            box["re"].configure(state="disabled")
         except Exception:
             pass
         if queued:
@@ -2032,6 +2057,67 @@ class App:
                                bool(self.ai_headless.get()), shared),
                          daemon=True).start()
 
+    def ai_cancel(self, group):
+        """⏹ 取消该板块识别：中断正在进行的抓取，或让排队任务直接跳过。"""
+        box = self.box_widgets.get(group)
+        if box is None or group not in self._ai_busy_groups:
+            return
+        self._ai_cancel_set.add(group)
+        try:
+            box["stat"].configure(text="取消中…")
+        except Exception:
+            pass
+        self.log_write("[智能识别] 「%s」板块：已请求取消，正在中断当前识别…\n" % group)
+        self.status.configure(text="🤖 正在取消「%s」的识别…" % group,
+                              foreground="#8a7a62")
+
+    def ai_regrab(self, group):
+        """🔄 重取：不重发指令，直接抓取豆包上一条回复并解析回填。
+
+        适用：指令已发出但回复卡住/解析失败/上次取消——豆包其实已经
+        生成过回复，重发指令既浪费又可能连发，直接抓即可。
+        """
+        box = self.box_widgets.get(group)
+        if box is None:
+            return
+        if group in self._ai_busy_groups:
+            self.log_write("[智能识别] 「%s」板块正在识别中，无需重取。\n" % group)
+            return
+        job = self._ai_last_job.get(group)
+        if not job:
+            messagebox.showinfo(
+                "重新获取",
+                "「%s」板块还没有识别记录。\n\n先用「🤖 智能识别」发送一次指令；"
+                "之后若回复一直卡住/解析失败/被取消，点「🔄 重取」即可直接"
+                "抓取豆包已生成的回复（不重发指令、不重复消耗）。" % group,
+                parent=self.root)
+            return
+        shared = bool(getattr(self, "ai_shared", None) and self.ai_shared.get())
+        if shared and getattr(self, "running", False):
+            messagebox.showwarning(
+                "重新获取",
+                "正在生图：共用账号模式下不能同时识别。\n\n请等生成完成后再试。",
+                parent=self.root)
+            return
+        self._ai_busy_groups.add(group)
+        self._ai_cancel_set.discard(group)
+        try:
+            box["btn"].configure(state="disabled")
+            box["stop"].configure(state="normal")
+            box["re"].configure(state="disabled")
+        except Exception:
+            pass
+        box["stat"].configure(text="重新获取中…（不重发指令）")
+        self.status.configure(text="🤖 正在重新获取「%s」的回复…" % group,
+                              foreground="#6b3fa0")
+        self.log_write("\n[智能识别] 「%s」板块 → 🔄 重新获取：不重发指令，"
+                       "直接抓取上一条回复…\n" % group)
+        threading.Thread(target=self._ai_extract_worker,
+                         args=(job["prompt"], job["specs"], job["min_fields"],
+                               job["account"], group, job["src"],
+                               job["headless"], job["shared"], True),
+                         daemon=True).start()
+
     def _ai_profile(self, account, shared=False):
         """AI 识别用的浏览器 profile。
 
@@ -2043,14 +2129,15 @@ class App:
         return base if shared else base.parent / (base.name + "-ai")
 
     def _ai_extract_worker(self, prompt, specs, min_fields, account, group,
-                           src, headless, shared):
+                           src, headless, shared, regrab=False):
         """把识别任务提交给 AI 常驻线程（playwright 对象绑定创建线程，
         不能在其他线程调用，故不再走子进程、直接投递到 _ai_loop）。
         src：描述原文，用于完成后校验 AI 返回的名称是否逐字来自原文。
         headless：后台无窗口模式（仅在扫码登录时临时切可见窗口）。
-        shared：与生图共用账号 profile。"""
+        shared：与生图共用账号 profile。
+        regrab：True=重新获取模式（不重发指令，只抓上一条回复）。"""
         self._ai_q.put((prompt, list(specs), min_fields, account, group,
-                        src, headless, shared))
+                        src, headless, shared, regrab))
 
     def _ai_loop(self):
         """AI 常驻线程：浏览器每账号只开一次、登录一次，之后所有识别复用
@@ -2140,10 +2227,21 @@ class App:
                 except Exception:
                     pass
                 continue
-            prompt, specs, min_fields, account, group, src, headless, shared = job
+            prompt, specs, min_fields, account, group, src, headless, shared, regrab = job
 
             def log(s):
                 self.q.put(("line", str(s).rstrip("\n") + "\n"))
+
+            # 排队期间被用户取消的任务：直接跳过，不再启动
+            if group in self._ai_cancel_set:
+                self._ai_cancel_set.discard(group)
+                log("[智能识别] 「%s」板块的识别任务已在开始前取消。" % group)
+                self.q.put(("ai_done", ({}, "cancelled", "", 1, account,
+                                        group, src)))
+                continue
+
+            def _cancelled():
+                return group in self._ai_cancel_set
 
             got, err_kind, raw, code = {}, "", "", 0
             last_exc = ""
@@ -2158,7 +2256,8 @@ class App:
                         _launch(headless, account, shared)
                     parsed, text, err = wg.run_ai_extract(
                         ctx, prompt, specs, timeout=120, min_fields=min_fields,
-                        account=account, log=log, headless=cur_headless)
+                        account=account, log=log, headless=cur_headless,
+                        cancel_check=_cancelled, regrab=regrab)
                     if err == "captcha" and cur_headless:
                         # 后台模式看不到豆包的人机验证弹层（点选图片+拖拽）
                         # → 切出可见窗口重试；可见模式下 run_ai_extract 会
@@ -2172,7 +2271,8 @@ class App:
                         parsed, text, err = wg.run_ai_extract(
                             ctx, prompt, specs, timeout=120,
                             min_fields=min_fields, account=account,
-                            log=log, headless=False)
+                            log=log, headless=False,
+                            cancel_check=_cancelled, regrab=regrab)
                     if err == "not_logged_in":
                         # 登录恢复唯一通道：弹出可见窗口扫码（手动登录）。
                         # 借登录态/导入画布曾能骗过页面检测，但死会话会让
@@ -2195,6 +2295,11 @@ class App:
                                 log=log, headless=False)
                         else:
                             err = "login_scan_timeout"
+                    if err == "cancelled":
+                        # 用户取消：立即收尾，不走任何重试/扫码分支
+                        got, raw, err_kind = parsed, text, err
+                        code = 1
+                        break
                     if err == "send_failed":
                         if attempts < 2:
                             # 指令没发出去（输入框残留）：页面状态可疑，
@@ -2247,9 +2352,19 @@ class App:
         box = self.box_widgets.get(group)
         try:
             box["btn"].configure(state="normal")   # 只恢复本板块按钮
+            box["stop"].configure(state="disabled")
+            box["re"].configure(state="normal")    # 有识别记录后「重取」可用
         except Exception:
             pass
         if not got:
+            if err_kind == "cancelled":
+                if box is not None:
+                    box["stat"].configure(text="已取消（可点「🔄 重取」直接抓回复）")
+                self.status.configure(text="智能识别已取消", foreground="#8a7a62")
+                self.log_write("[智能识别] 「%s」板块识别已取消。"
+                               "若指令已发出且豆包已开始回复，点「🔄 重取」"
+                               "可直接抓取，不重发指令。\n" % group)
+                return
             tips = {
                 "not_logged_in": "账号「%s」登录态已失效。\n工具已自动弹出浏览器窗口让你扫码；"
                                  "若当时没扫，请再点一次「🤖 智能识别」——"
@@ -2480,6 +2595,12 @@ class App:
                 if tag == "done":
                     self.running = False
                     self.go.configure(state="normal")
+                    try:
+                        self.btn_cancel.configure(state="disabled")
+                        self.btn_refetch.configure(
+                            state="normal" if self._last_gen else "disabled")
+                    except Exception:
+                        pass
                     self.status.configure(text="就绪", foreground="#8a7a62")
                     self.progress.set_target(1.0, running=False, force=True)
                     self.root.after(2500, self.progress.reset)
@@ -2702,7 +2823,13 @@ class App:
                 "auto_switch": bool(self.auto_switch.get()),
                 "silent": bool(self.silent.get())}
         self.running = True
+        self._cancel_gen = False
         self.go.configure(state="disabled")
+        try:
+            self.btn_cancel.configure(state="normal")
+            self.btn_refetch.configure(state="disabled")
+        except Exception:
+            pass
         style_note = ("风格：" + self.current_style["name"]) if (self.current_style and self.use_style.get()) else "无风格前缀"
         self.status.configure(text="生成中…（%s）" % style_note, foreground="#a15c00")
         self.q.put(("line", "[风格] %s | 画幅 %s | 变清晰 %s | 任务数 %d | 命名 %s | 账号 %s | %s\n" % (
@@ -2735,6 +2862,7 @@ class App:
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     text=True, encoding="utf-8", errors="replace",
                                     bufsize=1, env=env, cwd=str(HERE))
+            self._gen_proc = proc
             for line in proc.stdout:
                 line = line.rstrip("\n")
                 if line.startswith("RESULT_JSON: "):
@@ -2750,14 +2878,22 @@ class App:
                     self.q.put(("phase", (ti, total, "submit")))
                 elif "已受理" in line:
                     self.q.put(("phase", (ti, total, "gen")))
+                    # 记下会话/画布 ID：卡死后「🔄 重新获取」凭它去画布
+                    # 免费找回已生成的图
+                    m = re.search(r"会话=(\S+)\s+画布=(\S+)", line)
+                    if m:
+                        self._last_gen = (m.group(1), m.group(2),
+                                          task.get("name") or task.get("stem") or "")
                 elif line.startswith("[result]"):
                     self.q.put(("phase", (ti, total, "download")))
                 if line:
                     self.q.put(("line", line + "\n"))
             code = proc.wait()
+            self._gen_proc = None
         except Exception as exc:
             self.q.put(("line", "[异常] %s\n" % exc))
             code = -1
+            self._gen_proc = None
         if result:
             for f in result.get("files", []):
                 self.q.put(("file", f))
@@ -2872,11 +3008,93 @@ class App:
             pass
         return False
 
+    def cancel_gen(self):
+        """⏹ 取消生图：终止当前子进程并跳过剩余任务。
+
+        注意：已提交给豆包的任务在云端画布会继续完成（额度已消耗），
+        点「🔄 重新获取」可把已生成的图免费找回。
+        """
+        if not self.running:
+            return
+        self._cancel_gen = True
+        proc = self._gen_proc
+        self.q.put(("line", "[取消] 正在取消当前任务…\n"))
+        self.status.configure(text="取消中…", foreground="#a03030")
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def refetch_gen(self):
+        """🔄 重新获取：从云端画布抓回已生成但没下载下来的图片（不消耗额度）。"""
+        if getattr(self, "running", False):
+            messagebox.showinfo("重新获取", "正在生成中。请先「⏹ 取消」或等待完成。",
+                                parent=self.root)
+            return
+        if not self._last_gen:
+            messagebox.showinfo(
+                "重新获取",
+                "还没有生成记录。\n\n点「开始生成」后若卡在生成阶段，"
+                "「🔄 重新获取」可凭当次任务的画布 ID 把已生成的图直接抓回来"
+                "（不重新生成、不消耗额度）。",
+                parent=self.root)
+            return
+        cid, ws, name = self._last_gen
+        threading.Thread(target=self._refetch_worker, args=(cid, ws, name),
+                         daemon=True).start()
+
+    def _refetch_worker(self, cid, ws, name):
+        """后台跑 refetch 子进程：读画布节点 → 下载最新已完成图片。"""
+        self.q.put(("line", "\n[重新获取] 从画布抓取已生成的图片"
+                    "（不重新生成、不消耗额度）…\n"))
+        cmd = worker_cmd(["--output", str(self.output_dir),
+                          "refetch", "--conversation", str(cid),
+                          "--workspace", str(ws)])
+        if name:
+            cmd += ["--name", name]
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+        res = None
+        try:
+            proc = subprocess.Popen(cmd, creationflags=POPEN_FLAGS,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, encoding="utf-8", errors="replace",
+                                    bufsize=1, env=env, cwd=str(HERE))
+            for line in proc.stdout:
+                line = line.rstrip("\n")
+                if line.startswith("RESULT_JSON: "):
+                    try:
+                        res = json.loads(line[len("RESULT_JSON: "):])
+                    except Exception:
+                        res = None
+                    continue
+                if line:
+                    self.q.put(("line", line + "\n"))
+            proc.wait()
+        except Exception as exc:
+            self.q.put(("line", "[重新获取] 异常：%s\n" % exc))
+            return
+        if res and res.get("files"):
+            for f in res["files"]:
+                self.q.put(("file", f))
+            self.q.put(("line", "[重新获取] ✓ 已下载 %d 张图片到保存位置\n"
+                        % len(res["files"])))
+            self.status.configure(text="重新获取完成：已下载 %d 张图"
+                                  % len(res["files"]), foreground=self.GREEN_DK)
+        elif res:
+            self.q.put(("line", "[重新获取] ✗ %s\n"
+                        % (res.get("error") or "画布里没有可抓取的图片")))
+            self.status.configure(text="重新获取未成功，详见日志",
+                                  foreground="#b06a2c")
+
     def _worker(self, opts):
         total = len(opts["tasks"])
         ok_n = fail_n = 0
         login_tried = set()   # 每个账号只自动弹登录窗重试一次，防死循环
         for i, task in enumerate(opts["tasks"], 1):
+            if self._cancel_gen:
+                self.q.put(("line", "[取消] 剩余 %d 个任务已跳过。\n" % (total - i + 1)))
+                break
             head = task["prompt"][:30] + ("…" if len(task["prompt"]) > 30 else "")
             self.q.put(("line", "\n===== 任务 %d/%d：%s\n" % (i, total, head)))
             account = opts["account"]
@@ -2884,6 +3102,11 @@ class App:
             while True:
                 tried.append(account)
                 code, result, error_kind = self._run_generate(task, opts, account, i, total)
+                if self._cancel_gen:
+                    self.q.put(("line", "[取消] 任务 %d/%d 已取消。已提交给豆包的"
+                                "任务可能在云端画布已完成，点「🔄 重新获取」"
+                                "可免费找回图片。\n" % (i, total)))
+                    break
                 if code == 0 and result and result.get("ok"):
                     ok_n += 1
                     self.q.put(("line", "[完成] 任务 %d/%d 成功（账号 %s），共 %d 个文件\n" % (
@@ -2911,7 +3134,10 @@ class App:
                 self.q.put(("line", "[失败] 任务 %d/%d 未成功（退出码 %s，详见上方日志）\n" % (i, total, code)))
                 break
         self.q.put(("phase", (total, total, "done")))
-        if fail_n == 0:
+        if self._cancel_gen:
+            self.q.put(("line", "[取消] 生成已全部停止。若图片其实已生成，"
+                        "点「🔄 重新获取」可从画布免费找回。\n"))
+        elif fail_n == 0:
             self.q.put(("popup", ("info", "生成完成",
                                   "全部 %d 个任务成功，图片已保存到 results 文件夹。" % ok_n)))
         elif ok_n == 0:
@@ -3195,6 +3421,21 @@ def main():
         assert "【场景】" not in satext and "【人物】" in satext
         assert app.box_widgets["场景"]["src"].get("1.0", "end").strip() == ""
         assert app.box_widgets["场景"]["name"].get() == ""
+        # 取消/重取（识别）与取消/重新获取（生图）：按钮齐备、状态机正确
+        for g in ("人物", "场景", "道具"):
+            assert "stop" in app.box_widgets[g] and "re" in app.box_widgets[g]
+        assert callable(app.ai_cancel) and callable(app.ai_regrab)
+        assert callable(app.cancel_gen) and callable(app.refetch_gen)
+        app._ai_last_job["场景"] = {"prompt": "p", "specs": [], "min_fields": 1,
+                                    "account": "", "src": "s",
+                                    "headless": False, "shared": True}
+        app._ai_busy_groups.add("场景")
+        app.ai_cancel("场景")           # 排队任务取消：登记后可被跳过
+        assert "场景" in app._ai_cancel_set
+        app._ai_busy_groups.discard("场景")
+        app._apply_ai_fields({}, "cancelled", "", 1, "", "场景", "s")
+        assert "场景" not in app._ai_busy_groups   # 取消后忙态已复位
+        app._last_gen = ("conv-1", "cws_1", "测试命名")
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
         assert rs["kind"] == "scenesheet", rs["kind"]
