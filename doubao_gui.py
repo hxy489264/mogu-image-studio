@@ -1988,6 +1988,9 @@ class App:
         fields = dict(fields or {})
         wname = self.box_widgets.get(group, {}).get("name")
         override = (wname.get().strip() if wname is not None else "")
+        # 命名框有值 → 手改优先覆盖名称字段；命名框为空 → **不覆盖**，
+        # 保留缓存里 AI 识别的名称（否则一次版式切换重组就会把识别到的
+        # 名称抹掉，之后命名永远显示「未命名」，正文也随残缺字段漂移）
         if override:
             fields[db.TPL[kind]["name_key"]] = override
         if group in self.box_widgets:
@@ -2169,9 +2172,12 @@ class App:
                 text="🤖 豆包智能识别中（%s·%s）…复用登录态，约 10~40 秒" % (
                     group, tpl_label), foreground="#6b3fa0")
         self.log_write("\n[智能识别] 「%s」板块 → 模板「%s」（账号 %s，%d 字描述，"
-                       "%d 个字段）%s，等待豆包回复…\n" % (
+                       "%d 个字段%s）%s，等待豆包回复…\n" % (
                            group, tpl_label, account or "默认", len(text),
-                           len(specs), "，已排队" if queued else ""))
+                           len(specs),
+                           "，展板版式「%s」" % self._layout_cb_text()
+                           if kind == "character" else "",
+                           "，已排队" if queued else ""))
         # 识别 = 全新一轮：点击时清空上一轮产物（③栏/板块缓存/命名框），
         # 等新识别结果回填——旧资产不再和新资产串在同一张图里
         self._reset_asset_output(group)
@@ -2613,7 +2619,33 @@ class App:
 
         ③栏永远只有最新一轮识别的内容（点击板块「🤖 智能识别」时自动
         清空旧内容），合并 = ①风格块在前 + ③资产提示词 → 提示词框。
+        合并前对已识别板块做一次兜底重组（模板/版式/风格任一变化后，
+        ③栏可能停留旧文本）——保证合并出去的一定是当前版式的提示词。
         """
+        # 兜底重组：③栏停留旧版式文本时（人物板块组装后切过展板版式），
+        # 先按当前版式重组，保证合并出去的是最新提示词。只在「人物板块 +
+        # 当前版式非标准 + ③栏正文与当前版式组装结果不同」时触发——
+        # 这是版式切换已知会改正文的唯一路径；风格头/模板切换由各自事件
+        # 处理，不在此重复。
+        for g in list(self.box_widgets.keys()):
+            if g not in self.box_fields:
+                continue
+            kind_g = self._box_kind(g)
+            if kind_g != "character":
+                continue
+            cur_key = self._layout_key_for(kind_g)
+            out = (self.box_outputs.get(g) or "").strip()
+            if not out:
+                self.assemble_box(kind_g, self.box_fields[g], group=g)
+                continue
+            if cur_key == "standard":
+                continue
+            probe = db.assemble(kind_g, self.box_fields[g],
+                                shibao=bool(self.shibao.get()),
+                                realism=bool(self.realism.get()),
+                                layout_key=cur_key)
+            if (probe.get("positive") or "").strip() != out:
+                self.assemble_box(kind_g, self.box_fields[g], group=g)
         parts = []
         if self.seg_use["style"].get() and self._seg_text("style"):
             parts.append(self._seg_text("style"))
@@ -2627,10 +2659,16 @@ class App:
                 parent=self.root)
             return
         merged = "\n\n".join(parts)
+        segs = []
+        for g, _i, _ks in self.ASSET_GROUPS:
+            t = (self.box_outputs.get(g) or "").strip()
+            if t:
+                segs.append("%s %d字" % (g, len(t)))
         self.prompt.delete("1.0", "end")
         self.prompt.insert("1.0", merged)
-        self.log_write("[合成] 已合并 %d 栏（共 %d 字）→ 提示词，"
-                       "点「开始生成」出图\n" % (len(parts), len(merged)))
+        self.log_write("[合成] 已合并 %d 栏（共 %d 字%s）→ 提示词，点「开始生成」出图\n" % (
+            len(parts), len(merged),
+            "；" + "、".join(segs) if segs else ""))
         self.status.configure(text="已合并 %d 栏到提示词，点「开始生成」出图" % len(parts),
                               foreground="#0a7d32")
 
@@ -3642,6 +3680,23 @@ def main():
             save_engine_cfg(_ec_backup)   # 还原真实配置
         assert app._engine() in ("doubao", "agnes")
         assert callable(wg.cmd_agnes) and callable(EngineSettingsDialog)
+        # 合并兜底重组：人物板块 ③栏停留旧版式（standard）文本 + 当前选特写
+        # 版式 → seg_merge 触发前自动按当前版式重组；③栏已是当前版式则不动
+        app.layout_cb_index.set(0)
+        app._on_layout_change()
+        st = db.assemble("character", app.box_fields["人物"], layout_key="standard")
+        app.box_outputs["人物"] = st["positive"]
+        app.layout_cb_index.set(2)      # closeup_sheet（0=standard 1=pro 2=closeup）
+        app._on_layout_change()
+        assert app.box_outputs["人物"] != st["positive"]  # 版式切换已就地重组
+        # ③栏 = 当前版式正文（自检命名框为空 → show_name=False 的版式
+        # 删除「画面左上角显示名字」行，纯字段组装结果）
+        out1 = app.box_outputs["人物"]
+        assert "官方AAA游戏角色设定板" in out1        # closeup 版式正文已进③栏
+        assert "画面左上角显示名字" not in out1       # closeup show_name=False
+        assert "16:9横向宽画幅" not in out1          # standard 正文已被替换
+        app.layout_cb_index.set(0)
+        app._on_layout_change()
         app._last_gen = ("conv-1", "cws_1", "测试命名")
         rs = de.extract("天宫仙境·凌霄殿，多机位场景设计参考图，云海之上中轴对称"
                         "仙宫主殿，汉白玉长阶，飞瀑祥云，金色晨光体积光")
