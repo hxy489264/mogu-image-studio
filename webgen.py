@@ -1961,9 +1961,37 @@ def run_ai_extract(ctx, prompt, specs, timeout=120, min_fields=2,
         return full
 
     def _sent_confirmed() -> bool:
-        """指令前 40 字（去空白）已出现在聊天消息流（输入框除外）→ 已发送。"""
+        """指令前 40 字（去空白）出现在用户消息气泡里 → 已发送。
+
+        直接查 send_message 消息节点（豆包 DOM：用户消息 = send_message）。
+        旧判据「全页文本剔除输入框文本」不可靠：str.replace 会把聊天流里
+        刚发出的同文指令一并删掉——豆包发送成功后输入框常保留原文，此时
+        用户消息与输入框残留是同一段文字，全部被剔除后判定恒为「未发送」，
+        明明已发送却报 send_failed 反复重发/弹窗（场景/道具长指令最易踩中）。
+        """
         if not p_head:
             return False
+        try:
+            if page.evaluate(
+                """(head) => {
+                    const norm = (s) => (s || '').replace(/\\s+/g, '');
+                    const sels = ["[data-testid='send_message']",
+                        "[data-testid='send_message'] "
+                        + "[data-testid='message_text_content']",
+                        "[class*='message_text_content']"];
+                    for (const sel of sels) {
+                        for (const n of document.querySelectorAll(sel)) {
+                            if (norm(n.innerText || n.textContent)
+                                    .includes(head))
+                                return true;
+                        }
+                    }
+                    return false;
+                }""", p_head):
+                return True
+        except Exception:
+            pass
+        # 兜底：send_message 选择器失效（页面改版）时退回近似法
         norm = re.sub(r"\s+", "", _full_no_input())
         return p_head in norm
 
