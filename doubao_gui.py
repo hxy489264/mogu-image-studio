@@ -37,6 +37,7 @@
 提示词预设 prompts.json。
 """
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -50,8 +51,63 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
+
+# ---- 在线补丁引导（必须先于本地模块导入执行）--------------------------
+def _apply_patch_bootstrap():
+    """数据目录 patches/ 优先于打包内置代码（在线打补丁的加载端）。
+
+    - patches/ 插到 sys.path 最前：补丁版 webgen/db/app_paths 等模块
+      优先于内置版（配合 updater.py 的「检查更新」按钮使用）。
+    - patches/doubao_gui.py 存在时直接以补丁版主程序执行，内置版只当
+      引导壳；sys._STUDIO_PATCH_APPLIED 防止补丁版再次递归替换。
+    - 补丁版主程序启动即崩 → 记录错误并自动回滚（删除补丁主程序），
+      下次启动回退内置版，保证客户永远不会被坏补丁锁死。
+    """
+    try:
+        import sys as _sys
+        if _sys.platform == "darwin" and getattr(_sys, "frozen", False):
+            pdir = Path.home() / "Library" / "Application Support" \
+                / "生图工坊" / "patches"
+        else:
+            import app_paths
+            pdir = Path(app_paths.data_dir()) / "patches"
+        if not pdir.is_dir():
+            return
+        s = str(pdir)
+        if s in _sys.path:
+            _sys.path.remove(s)
+        _sys.path.insert(0, s)
+        # 已导入的内置 app_paths 作废：补丁目录里的同名模块（如有）顶上
+        _sys.modules.pop("app_paths", None)
+        main_py = pdir / "doubao_gui.py"
+        if main_py.is_file() and \
+                not getattr(_sys, "_STUDIO_PATCH_APPLIED", False):
+            _sys._STUDIO_PATCH_APPLIED = True
+            try:
+                src = main_py.read_text(encoding="utf-8")
+                g = {"__name__": "__main__", "__file__": str(main_py)}
+                exec(compile(src, str(main_py), "exec"), g)
+                raise SystemExit(0)
+            except SystemExit:
+                raise
+            except Exception:
+                try:
+                    import traceback
+                    (pdir / "_patch_main_error.txt").write_text(
+                        traceback.format_exc(), encoding="utf-8")
+                    main_py.unlink()
+                except Exception:
+                    pass
+    except SystemExit:
+        raise
+    except Exception:
+        pass  # 补丁引导任何异常都回退内置版，不影响正常启动
+
+
+_apply_patch_bootstrap()
+
 # 版本号：显示在窗口标题与顶部横幅（发版时同步更新）
-APP_VERSION = "v1.0.1"
+APP_VERSION = "v1.0.2"
 
 import app_paths
 import asset_extract as ae
@@ -63,6 +119,7 @@ import license_manager as lm
 import smart_extract as se
 import ai_extract as ax
 import webgen as wg
+import updater
 
 HERE = app_paths.data_dir()           # 可写数据目录（打包后=exe 所在目录）
 RES = app_paths.res_dir()             # 只读资源目录（打包后=_MEIPASS）
@@ -1905,6 +1962,9 @@ class App:
         self.btn_engine = ttk.Button(outrow, text="⚙ 模型设置", width=11,
                                      command=self.open_engine_settings)
         self.btn_engine.pack(side="left", padx=(8, 0))
+        self.btn_patch = ttk.Button(outrow, text="🩹 检查更新", width=11,
+                                    command=self.check_patch_update)
+        self.btn_patch.pack(side="left", padx=(8, 0))
         self._refresh_engine_button()
 
         # 按钮行
@@ -3212,6 +3272,9 @@ class App:
                 pass
 
     def _poll(self):
+        if not getattr(self, "_patch_checked", False):
+            self._patch_checked = True
+            self.root.after(5000, self._patch_startup_check)  # 启动后静默检查一次
         try:
             while True:
                 tag, payload = self.q.get_nowait()
@@ -3245,6 +3308,31 @@ class App:
                         self.listbox.insert(0, payload)
                 elif tag == "refresh_accounts":
                     self.refresh_accounts()
+                elif tag == "patch_ui_reset":
+                    try:
+                        self.btn_patch.configure(state="normal")
+                    except Exception:
+                        pass
+                elif tag == "patch_hint":
+                    try:
+                        self.status.configure(
+                            text="有新补丁：点「🩹 检查更新」安装",
+                            foreground="#b06a2c")
+                    except Exception:
+                        pass
+                elif tag == "patch_restart":
+                    if messagebox.askyesno(
+                            "补丁已就绪",
+                            "补丁已下载完成，重启工具后生效。\n\n现在就重启吗？",
+                            parent=self.root):
+                        try:
+                            os.execv(sys.executable,
+                                     [sys.executable] + sys.argv)
+                        except Exception as exc:
+                            messagebox.showwarning(
+                                "重启失败",
+                                "自动重启失败（%s）。\n请手动关闭工具后重新打开。"
+                                % exc, parent=self.root)
                 elif tag == "ai_done":
                     self._apply_ai_fields(*payload)
                 elif tag == "ai_pref":
@@ -3408,6 +3496,43 @@ class App:
             self.btn_engine.configure(text="⚙ 模型设置（%s）" % short)
         except Exception:
             pass
+
+    # ---- 在线补丁 ------------------------------------------------------
+    def check_patch_update(self):
+        """🩹 检查更新：后台线程拉补丁清单并应用，完成后提示重启。"""
+        self.btn_patch.configure(state="disabled")
+        self.status.configure(text="正在检查更新…", foreground="#8a7a62")
+        threading.Thread(target=self._patch_apply_bg, daemon=True).start()
+
+    def _patch_apply_bg(self):
+        def log(s):
+            self.q.put(("line", s + "\n"))
+        log("[补丁] 正在连接补丁服务器…")
+        status, msg = updater.check_and_apply(log=log)
+        if status == "applied":
+            self.q.put(("line", "[补丁] %s\n" % msg))
+            self.q.put(("patch_restart", None))
+        else:
+            self.q.put(("popup", ("info", "检查更新", msg)))
+            self.q.put(("line", "[补丁] %s\n" % msg))
+        self.q.put(("patch_ui_reset", None))
+
+    def _patch_startup_check(self):
+        """启动 5 秒后轻量检查一次（只看版本号，不打扰用户）。"""
+        threading.Thread(target=self._patch_startup_bg, daemon=True).start()
+
+    def _patch_startup_bg(self):
+        r = None
+        try:
+            r = updater.check_only()
+        except Exception:
+            r = None
+        if r and r[0]:
+            self.q.put(("line",
+                        "[补丁] 检测到新补丁（版本 %d）：%s\n"
+                        "点「🩹 检查更新」一键安装，无须重新下载安装包。\n"
+                        % (r[1], r[2] or "")))
+            self.q.put(("patch_hint", None))
 
     def open_engine_settings(self):
         EngineSettingsDialog(self.root, on_saved=lambda _eng: (
@@ -4352,6 +4477,34 @@ def main():
         # 恢复网页对话：reset 入口 + webgen login --reset 参数在位
         assert callable(app.reset_web_session) and callable(app._reset_web_worker)
         assert "--reset" in open(wg.__file__, encoding="utf-8").read()
+        # 在线补丁系统：模块入口在位 + 引导函数存在 + 补丁目录可定位 +
+        # apply_manifest 落盘/校验/版本号写入（离线模拟，不联网）
+        assert callable(app.check_patch_update) and callable(app._patch_apply_bg)
+        assert "_apply_patch_bootstrap" in open(
+            __file__, encoding="utf-8").read()
+        assert callable(updater.check_only) and callable(updater.check_and_apply)
+        import tempfile
+        with tempfile.TemporaryDirectory() as _td:
+            _pd = Path(_td)
+            _fake = {"patch_version": 7, "notes": "t",
+                     "files": {"webgen.py": hashlib.sha256(b"x").hexdigest()}}
+            # fetch 注入：离线验证落盘/校验/版本号逻辑，不访问网络
+            updater.apply_manifest(_fake, _pd, log=lambda s: None,
+                                   fetch=lambda name: b"x")
+            assert (_pd / "webgen.py").read_bytes() == b"x"
+            assert (_pd / "version.txt").read_text() == "7"
+            assert updater.local_version(_pd) == 7
+            # sha 不符必须拒绝（防下载不完整）
+            _bad = {"patch_version": 8, "files":
+                    {"webgen.py": "0" * 64}}
+            try:
+                updater.apply_manifest(_bad, _pd, log=lambda s: None,
+                                       fetch=lambda name: b"y")
+                raise AssertionError("坏 sha 未被拦截")
+            except ValueError:
+                pass
+        # send_failed 修复：发送确认改为查 send_message 消息气泡 DOM
+        assert "send_message" in open(wg.__file__, encoding="utf-8").read()
         # 合并兜底重组：人物板块 ③栏停留旧版式（standard）文本 + 当前选特写
         # 版式 → seg_merge 触发前自动按当前版式重组；③栏已是当前版式则不动
         app.layout_cb_index.set(0)
