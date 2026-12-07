@@ -1,0 +1,9 @@
+{
+  "patch_version": 1,
+  "notes": "v1.0.2：修复场景/道具智能识别反复弹窗（发送确认改查消息气泡）；新增在线补丁系统",
+  "files": {
+    "webgen.py": "1e253023016b7cf4e8696713f317c8011621b7cc7246357dbec4c086b97a7cab",
+    "doubao_gui.py": "f407b80aa614f634faf5590238eaf8bafcf7ef5d03ae18a2426dfce8f29dbdd1",
+    "updater.py": "417cc2a2667e6644eb9c80837bc214b664b78a4c4b3baa95f21390c2e4602365"
+  }
+}
