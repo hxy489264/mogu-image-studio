@@ -28,8 +28,6 @@ jobs:
         include:
           - arch: arm64
             runner: macos-15
-          - arch: x86_64
-            runner: macos-15-intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -74,16 +72,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: agent-mac-latest
-          name: 生图工坊 · 代理版 macOS（双架构）
+          name: 生图工坊 · 代理版 macOS（Apple Silicon）
           body: |
             代理版 macOS 安装包（配置清空，首次运行自行填 Key）。
-            包含全部引擎修复 + TT Image 2.6 参数修复 + 闪退诊断日志。
+            包含全部引擎修复 + TT Image 2.6 参数修复 + 闪退诊断日志 + 在线补丁。
 
-            **请按芯片选择：**
-            - Apple Silicon（M1/M2/M3/M4）→ ShengtuStudio-Agent-macOS-arm64.zip
-            - Intel 芯片 → ShengtuStudio-Agent-macOS-x86_64.zip
+            **适用：Apple Silicon（M1/M2/M3/M4）芯片** → ShengtuStudio-Agent-macOS-arm64.zip
 
-            不确定芯片：点左上角苹果菜单 → 关于本机，看「芯片」一栏。
+            确认芯片：点左上角苹果菜单 → 关于本机，看「芯片」一栏。
 
             首次打开若提示「无法验证开发者」：右键 .app → 打开；
             若仍打不开，终端执行 `xattr -cr /路径/生图工坊.app` 再双击。
