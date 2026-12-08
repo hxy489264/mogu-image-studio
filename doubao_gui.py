@@ -120,6 +120,7 @@ import smart_extract as se
 import ai_extract as ax
 import webgen as wg
 import updater
+import mj_prompts as mjp
 
 HERE = app_paths.data_dir()           # 可写数据目录（打包后=exe 所在目录）
 RES = app_paths.res_dir()             # 只读资源目录（打包后=_MEIPASS）
@@ -1245,6 +1246,164 @@ def save_engine_cfg(ec: dict, set_current: bool = True):
     save_config(cfg)
 
 
+class MJPromptLibrary(tk.Toplevel):
+    """📚 MJ 提示词库：浏览/搜索 docx 提示词 + MJ 词库/配方/参数，一键填入提示词框。
+
+    左列分类导航，右列条目列表，底部预览与「填入提示词」「复制」按钮。
+    条目结构统一为 (显示名, 完整文本)，填入时由调用方决定覆盖还是追加。
+    """
+
+    # 分类 -> [(显示名, 文本)] 的构造
+    @staticmethod
+    def _sections():
+        secs = {}
+        for grp in ("真人", "漫剧", "场景"):
+            secs["%s·客户提示词" % grp] = [
+                ("%s｜%s" % (grp, it["name"]), it["text"])
+                for it in mjp.PROMPTS.get(grp, [])
+            ]
+        for g, words in mjp.WORDS.items():
+            secs["词库·%s" % g] = [("· " + w, w) for w in words]
+        secs["配方骨架"] = [(n, t) for n, t in mjp.RECIPES]
+        secs["参数速查"] = []
+        secs["参数速查"].append(("结构公式", mjp.PARAMS["结构公式"]))
+        secs["参数速查"] += [("· " + p, p) for p in mjp.PARAMS["常用参数"]]
+        secs["参数速查"] += [
+            ("版本兼容", mjp.PARAMS["版本兼容"]),
+            ("实操心法", mjp.PARAMS["实操心法"]),
+            ("负面清单", mjp.PARAMS["负面清单"]),
+        ]
+        return secs
+
+    def __init__(self, master, on_insert):
+        super().__init__(master)
+        self.title("📚 MJ 提示词库 · 电影级描述 / 词库 / 配方")
+        self.geometry("960x620")
+        self.resizable(True, True)
+        self.transient(master)
+        self.grab_set()
+        self._on_insert = on_insert
+        self.configure(bg="#f6efdf")
+        self._secs = self._sections()
+        self._cat_names = list(self._secs)
+
+        root = tk.Frame(self, bg="#f6efdf", padx=14, pady=12)
+        root.pack(fill="both", expand=True)
+
+        # 顶部：分类 + 搜索
+        top = tk.Frame(root, bg="#f6efdf")
+        top.pack(fill="x", pady=(0, 8))
+        tk.Label(top, text="分类", font=(_UI_FONT, 9, "bold"),
+                 fg="#6e5338", bg="#f6efdf").pack(side="left")
+        self.cat_cb = ttk.Combobox(top, values=self._cat_names,
+                                   state="readonly", width=22, font=(_UI_FONT, 9))
+        self.cat_cb.current(0)
+        self.cat_cb.pack(side="left", padx=(6, 14))
+        self.cat_cb.bind("<<ComboboxSelected>>", lambda _e: self._refresh_list())
+        tk.Label(top, text="搜索", font=(_UI_FONT, 9),
+                 fg="#6e5338", bg="#f6efdf").pack(side="left")
+        self.search = tk.Entry(top, width=28, font=(_UI_FONT, 9),
+                               relief="flat", bg="#fffef9", fg="#55432e",
+                               highlightthickness=1, highlightbackground="#dccbaa")
+        self.search.pack(side="left", padx=(6, 0))
+        self.search.bind("<KeyRelease>", lambda _e: self._refresh_list())
+        self.cnt = tk.Label(top, text="", font=(_UI_FONT, 8),
+                            fg="#8a7a62", bg="#f6efdf")
+        self.cnt.pack(side="left", padx=(10, 0))
+
+        # 中部：左列表 + 右预览
+        mid = tk.Frame(root, bg="#f6efdf")
+        mid.pack(fill="both", expand=True)
+        lstf = tk.Frame(mid, bg="#f6efdf")
+        lstf.pack(side="left", fill="y", padx=(0, 8))
+        tk.Label(lstf, text="条目", font=(_UI_FONT, 9, "bold"),
+                 fg="#6e5338", bg="#f6efdf").pack(anchor="w")
+        self.listbox = tk.Listbox(lstf, width=34, font=(_UI_FONT, 9),
+                                  bg="#fffef9", fg="#55432e", relief="flat",
+                                  highlightthickness=1, highlightbackground="#dccbaa",
+                                  selectbackground="#c9d9a8")
+        self.listbox.pack(side="left", fill="y")
+        sb = ttk.Scrollbar(lstf, orient="vertical", command=self.listbox.yview)
+        sb.pack(side="left", fill="y")
+        self.listbox.configure(yscrollcommand=sb.set)
+        self.listbox.bind("<<ListboxSelect>>", lambda _e: self._on_select())
+
+        prevf = tk.Frame(mid, bg="#f6efdf")
+        prevf.pack(side="left", fill="both", expand=True)
+        tk.Label(prevf, text="预览（英文描述可直接用于豆包/TT Image 等生图）",
+                 font=(_UI_FONT, 9, "bold"), fg="#6e5338", bg="#f6efdf").pack(anchor="w")
+        self.preview = scrolledtext.ScrolledText(
+            prevf, wrap="word", font=(_UI_FONT, 9), bg="#fffef9", fg="#55432e",
+            relief="flat", highlightthickness=1, highlightbackground="#dccbaa", padx=8, pady=6)
+        self.preview.pack(fill="both", expand=True)
+        self.preview.configure(state="disabled")
+
+        # 底部：操作按钮
+        bot = tk.Frame(root, bg="#f6efdf")
+        bot.pack(fill="x", pady=(10, 0))
+        tk.Button(bot, text="✅ 填入提示词框", font=(_UI_FONT, 10),
+                  bg="#6f9455", fg="white", relief="flat", padx=14, pady=5,
+                  command=self._insert).pack(side="left")
+        tk.Button(bot, text="📋 复制", font=(_UI_FONT, 10),
+                  bg="#efe4c9", fg="#55432e", relief="flat", padx=14, pady=5,
+                  command=self._copy).pack(side="left", padx=(8, 0))
+        tk.Button(bot, text="关闭", font=(_UI_FONT, 10),
+                  bg="#efe4c9", fg="#55432e", relief="flat", padx=14, pady=5,
+                  command=self.destroy).pack(side="right")
+        tk.Label(bot, text="提示：MJ 参数（--ar/--stylize 等）仅供知识参考，"
+                 "对豆包/TT Image 等 API 无效；英文描述段可直接用。",
+                 font=(_UI_FONT, 8), fg="#8a7a62", bg="#f6efdf").pack(side="left", padx=(14, 0))
+
+        self._visible = []
+        self._refresh_list()
+
+    def _refresh_list(self):
+        cat = self.cat_cb.get()
+        kw = self.search.get().strip().lower()
+        items = self._secs.get(cat, [])
+        if kw:
+            items = [(n, t) for n, t in items if kw in n.lower() or kw in t.lower()]
+        self._visible = items
+        self.listbox.delete(0, "end")
+        for n, _t in items:
+            self.listbox.insert("end", n)
+        self.cnt.configure(text="共 %d 条" % len(items))
+        self._show(None)
+
+    def _on_select(self):
+        sel = self.listbox.curselection()
+        self._show(self._visible[sel[0]] if sel else None)
+
+    def _show(self, item):
+        self.preview.configure(state="normal")
+        self.preview.delete("1.0", "end")
+        if item:
+            self.preview.insert("1.0", item[1])
+        self.preview.configure(state="disabled")
+
+    def _current_text(self):
+        sel = self.listbox.curselection()
+        return self._visible[sel[0]][1] if sel and self._visible else ""
+
+    def _insert(self):
+        text = self._current_text()
+        if not text:
+            messagebox.showinfo("提示", "请先选一条提示词。", parent=self)
+            return
+        self._on_insert(text)
+        self.destroy()
+
+    def _copy(self):
+        text = self._current_text()
+        if not text:
+            messagebox.showinfo("提示", "请先选一条提示词。", parent=self)
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_tip = None
+        messagebox.showinfo("已复制", "已复制到剪贴板。", parent=self)
+
+
 class EngineSettingsDialog(tk.Toplevel):
     """⚙ 模型设置：选择生图引擎、配置 Agnes API Key/模型/档位。"""
 
@@ -1910,6 +2069,8 @@ class App:
         ttk.Label(trow, text="✨ 提示词：").pack(side="left")
         ttk.Button(trow, text="🗑 一键清空", style="Soft.TButton",
                    command=self.clear_prompt).pack(side="left", padx=(8, 0))
+        ttk.Button(trow, text="📚 MJ提示词库", style="Soft.TButton",
+                   command=self.open_mj_library).pack(side="left", padx=(8, 0))
         self.style_state = ttk.Label(trow, text="（未选风格，直接使用下方提示词）",
                                      foreground=self.INK_SOFT)
         self.style_state.pack(side="left", padx=(8, 0))
@@ -2205,6 +2366,22 @@ class App:
         self.status.configure(
             text="提示词已清空，可直接粘贴下一条；风格设置保持不变",
             foreground="#8a7a62")
+
+    def open_mj_library(self):
+        """打开 📚 MJ 提示词库面板：浏览/搜索提示词，选中后填入提示词框。"""
+        try:
+            MJPromptLibrary(self.root, self._mj_insert_prompt)
+        except Exception as e:
+            self.log_write("[MJ库] 打开失败：%s\n" % e)
+            messagebox.showerror("MJ提示词库", "打开失败：%s" % e)
+
+    def _mj_insert_prompt(self, text):
+        """MJ 库选中条目 → 覆盖填入①提示词框（旧内容可直接被一键清空恢复）。"""
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", text)
+        self.status.configure(text="已从 MJ 提示词库填入，可直接生成或微调",
+                              foreground="#0a7d32")
+        self.log_write("[MJ库] 已填入提示词（%d 字）\n" % len(text))
 
     def update_style_state(self):
         if self.current_style and self.use_style.get():
@@ -4167,9 +4344,10 @@ def main():
         assert resolve_output_dir("Z:/不存在的目录_xyz") == RESULTS
         assert resolve_output_dir(str(RESULTS)) == RESULTS.resolve()
         assert app.output_entry.get() == str(app.output_dir)
-        assert len(app.styles) == 275, "style count=%d" % len(app.styles)
+        # 275 原始 + 8 条 MJ 提炼风格（真人4/3D漫剧1/场景3）= 283
+        assert len(app.styles) == 283, "style count=%d" % len(app.styles)
         assert sum(1 for s in app.styles
-                   if style_category(s["name"])[0] == "场景风格") == 24
+                   if style_category(s["name"])[0] == "场景风格") == 27
         assert sum(1 for s in app.styles
                    if style_category(s["name"])[0] == "道具风格") == 18
         assert sum(1 for s in app.styles
@@ -4178,10 +4356,10 @@ def main():
         app.big_var.set("华丽幻想")
         app._on_big_change()
         assert app.style_list.size() == 9, "华丽幻想 count=%d" % app.style_list.size()
-        # 真人 61 + 真人古代风格 + 现代真人风格（早期无前缀，已归入）= 63
+        # 真人 61 + 古代/现代无前缀归入 2 + MJ 提炼 4 = 67
         app.big_var.set("真人")
         app._on_big_change()
-        assert app.style_list.size() == 63, "真人 count=%d" % app.style_list.size()
+        assert app.style_list.size() == 67, "真人 count=%d" % app.style_list.size()
         app.small_var.set("玄幻修仙")
         app.refresh_styles()
         assert app.style_list.size() == 4, "真人·玄幻修仙 count=%d" % app.style_list.size()
@@ -4196,7 +4374,7 @@ def main():
         assert app.style_list.size() == 11, "真人·古代宫廷 count=%d" % app.style_list.size()
         app.small_var.set("全部")
         app.refresh_styles()
-        assert app.style_list.size() == 63
+        assert app.style_list.size() == 67
         # 账号池断言
         assert app.account_cb.get() == "默认", app.account_cb.get()
         assert app._account_list()[0] == "默认"
@@ -4505,6 +4683,13 @@ def main():
                 pass
         # send_failed 修复：发送确认改为查 send_message 消息气泡 DOM
         assert "send_message" in open(wg.__file__, encoding="utf-8").read()
+        # MJ 提示词库：数据模块 + GUI 入口 + 风格库新条目在位
+        assert sum(len(v) for v in mjp.PROMPTS.values()) == 14
+        assert len(mjp.RECIPES) >= 5 and len(mjp.WORDS) >= 4
+        assert callable(app.open_mj_library) and callable(app._mj_insert_prompt)
+        assert "open_mj_library" in open(__file__, encoding="utf-8").read()
+        _mj_styles = [s for s in app.styles if s["id"].startswith("local-mj")]
+        assert len(_mj_styles) == 8, len(_mj_styles)
         # 合并兜底重组：人物板块 ③栏停留旧版式（standard）文本 + 当前选特写
         # 版式 → seg_merge 触发前自动按当前版式重组；③栏已是当前版式则不动
         app.layout_cb_index.set(0)
