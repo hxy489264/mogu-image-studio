@@ -41,6 +41,7 @@ python -m PyInstaller --noconfirm --clean \
   --collect-all cryptography \
   --hidden-import playwright.sync_api \
   --hidden-import cryptography.hazmat.primitives.ciphers.aead \
+  --hidden-import mj_prompts \
   doubao_gui.py
 
 echo "[4/4] 压缩产物 ..."
