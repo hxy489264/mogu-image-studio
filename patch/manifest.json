@@ -1,9 +1,11 @@
 {
-  "patch_version": 1,
-  "notes": "v1.0.2：修复场景/道具智能识别反复弹窗（发送确认改查消息气泡）；新增在线补丁系统",
+  "patch_version": 2,
+  "notes": "v1.0.2 源码版：MJ纯风格册(人物/场景/道具·中文简介)并入左区 + 英文风格智能识别 + TT Image2.6 resolution参数修复 + 场景/道具识别弹窗修复",
   "files": {
+    "doubao_gui.py": "03617079584c4849e54c8dd1bc9c1fd423e69c1b2961573cbb4d7906e3cbd571",
     "webgen.py": "1e253023016b7cf4e8696713f317c8011621b7cc7246357dbec4c086b97a7cab",
-    "doubao_gui.py": "f407b80aa614f634faf5590238eaf8bafcf7ef5d03ae18a2426dfce8f29dbdd1",
-    "updater.py": "417cc2a2667e6644eb9c80837bc214b664b78a4c4b3baa95f21390c2e4602365"
+    "updater.py": "417cc2a2667e6644eb9c80837bc214b664b78a4c4b3baa95f21390c2e4602365",
+    "mj_style_lib.py": "ec7c0aad7b3295b48116ce4644de436f85ba030d5cafa121fe51a7fd0181c3a4",
+    "mj_prompts.py": "64c846b4460843fac7a3ab31f9e5dba4d159edd5feddd2051a68800c5481ac0d"
   }
 }
