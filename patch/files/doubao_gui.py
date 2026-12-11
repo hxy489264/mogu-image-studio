@@ -120,6 +120,11 @@ import smart_extract as se
 import ai_extract as ax
 import webgen as wg
 import updater
+import mj_prompts as mjp
+import mj_style_lib as msl
+
+# 英文风格提取用的伪板块 key（走同一条 AI 常驻线程/登录态链路）
+STYLE_GROUP = "__style__"
 
 HERE = app_paths.data_dir()           # 可写数据目录（打包后=exe 所在目录）
 RES = app_paths.res_dir()             # 只读资源目录（打包后=_MEIPASS）
@@ -167,7 +172,7 @@ RATIOS = ["16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"]
 # 风格库两级分类：大类 = 名称前缀【】，小类 = 主题语义分组
 # （例：真人大类 → 都市 / 校园 / 古代宫廷 / 玄幻修仙 / 悬疑灵异 / 科幻末世…）
 STYLE_BIGS = ["真人", "2D漫剧", "3D漫剧", "华丽幻想",
-              "艺术风格", "场景风格", "道具风格"]
+              "艺术风格", "场景风格", "道具风格", "MJ风格"]
 
 # 61 个共通主题 → 语义小类（真人/2D漫剧/3D漫剧 三大类的主题完全相同）
 _THEME_GROUP = {}
@@ -204,7 +209,8 @@ for _n in ("韩国·都市浪漫韩剧风 韩国·财阀职场冷奢风 韩国·
 
 # 小类展示顺序（大类内全部出现的组都会列出，缺省排最后）
 _SMALL_ORDER = ["全部", "都市", "校园", "乡村田园", "古代宫廷", "武侠", "玄幻修仙",
-                "悬疑灵异", "科幻末世", "年代", "海外剧", "其他"]
+                "悬疑灵异", "科幻末世", "年代", "海外剧", "其他",
+                "人物", "场景", "道具"]
 
 # 早期无前缀的 5 个风格 → 归入对应大类/小类
 _NO_PREFIX_MAP = {
@@ -219,11 +225,13 @@ _PREFIX_ALIAS = {"华丽幻想3D": "华丽幻想", "华丽幻想仿真人": "华
 
 
 def style_category(name):
-    """风格名 → (大类, 小类)。"""
+    """风格名 → (大类, 小类)。MJ 风格条目形如【MJ风格·人物】中文简介。"""
     m = re.match(r"【([^】]+)】(.+)", name)
     if not m:
         return _NO_PREFIX_MAP.get(name, ("其他", "全部"))
     big, rest = m.group(1), m.group(2)
+    if big.startswith("MJ风格·"):
+        return "MJ风格", big.split("·", 1)[1]
     big = _PREFIX_ALIAS.get(big, big)
     if big in ("真人", "2D漫剧", "3D漫剧"):
         return big, _THEME_GROUP.get(rest, "其他")
@@ -314,6 +322,12 @@ def load_styles():
                     "name": name,
                     "tag": m.group(1) if m else "简洁风格",
                     "remark": remark})
+    # MJ 纯风格并入左区风格册：单一数据源 mj_style_lib.MJ_BOOK，
+    # 中文简介做列表名、英文风格词做注入内容，与其他风格完全同款交互。
+    for _ms in msl.book_style_items():
+        out.append({"id": _ms["id"], "name": _ms["name"],
+                    "tag": _ms["tag"], "remark": _ms["remark"],
+                    "note": _ms["note"]})
     return out
 
 
@@ -1245,6 +1259,175 @@ def save_engine_cfg(ec: dict, set_current: bool = True):
     save_config(cfg)
 
 
+class MJPromptLibrary(tk.Toplevel):
+    """🎬 MJ 风格册：像「风格收集册」那样按 人物 / 场景 / 道具 分类浏览纯风格词。
+
+    单一数据源 = mj_style_lib.MJ_BOOK（人物/场景/道具 → 风格子类 → 纯英文风格词），
+    与左区通用风格库彻底分离。选中条目 → 「写入①风格栏」→ 走「🔗 合并 → 提示词」
+    链路进生图（不再覆盖提示词框），可叠加③栏资产一起合并。
+    """
+
+    def __init__(self, master, on_insert):
+        super().__init__(master)
+        self.title("🎬 MJ 风格册 · 人物 / 场景 / 道具（写入①栏 → 合并出图）")
+        self.geometry("960x640")
+        self.resizable(True, True)
+        self.transient(master)
+        self.grab_set()
+        self._on_insert = on_insert
+        self.configure(bg="#f6efdf")
+
+        root = tk.Frame(self, bg="#f6efdf", padx=14, pady=12)
+        root.pack(fill="both", expand=True)
+
+        # 顶部说明
+        tk.Label(root, text="选中风格 → 写入①栏 → 点主界面「🔗 合并 → 提示词」即可与资产一起生图；"
+                 "只含风格描写，可套任意人物 / 场景 / 道具。",
+                 font=(_UI_FONT, 9), fg="#6e5338", bg="#f6efdf",
+                 wraplength=900, justify="left").pack(anchor="w", pady=(0, 8))
+
+        # 中部：人物 / 场景 / 道具 三个标签页，各自 子类筛选 + 搜索 + 列表 + 预览
+        self.nb = ttk.Notebook(root)
+        self.nb.pack(fill="both", expand=True)
+        self.nb.bind("<<NotebookTabChanged>>", lambda _e: self._refresh_list(_all=False))
+        self._tabs = {}
+        self._all_cats = msl.book_cats()
+        self._sub_cbs = {}
+        for cat in self._all_cats:
+            page = tk.Frame(self.nb, bg="#f6efdf", padx=6, pady=6)
+            subs = ["全部"] + msl.book_subcats(cat)
+            n = len(msl.book_flat(cat))
+            self.nb.add(page, text=" %s（%d）" % (cat, n))
+
+            # 子类 + 搜索行
+            filt = tk.Frame(page, bg="#f6efdf")
+            filt.pack(fill="x", pady=(0, 5))
+            tk.Label(filt, text="风格子类", font=(_UI_FONT, 9, "bold"),
+                     fg="#6e5338", bg="#f6efdf").pack(side="left")
+            scb = ttk.Combobox(filt, values=subs, state="readonly",
+                               width=11, font=(_UI_FONT, 9))
+            scb.current(0)
+            scb.pack(side="left", padx=(6, 12))
+            scb.bind("<<ComboboxSelected>>", lambda _e, c=cat: self._refresh_list(cat=c))
+            self._sub_cbs[cat] = scb
+            tk.Label(filt, text="搜索", font=(_UI_FONT, 9),
+                     fg="#6e5338", bg="#f6efdf").pack(side="left")
+            se = tk.Entry(filt, width=20, font=(_UI_FONT, 9),
+                          relief="flat", bg="#fffef9", fg="#55432e",
+                          highlightthickness=1, highlightbackground="#dccbaa")
+            se.pack(side="left", padx=(6, 0))
+            se.bind("<KeyRelease>", lambda _e, c=cat: self._refresh_list(cat=c))
+            if not hasattr(self, "_searches"):
+                self._searches = {}
+            self._searches[cat] = se
+
+            lstf = tk.Frame(page, bg="#f6efdf")
+            lstf.pack(side="left", fill="y", padx=(0, 8))
+            tk.Label(lstf, text="风格条目", font=(_UI_FONT, 9, "bold"),
+                     fg="#6e5338", bg="#f6efdf").pack(anchor="w")
+            lb = tk.Listbox(lstf, width=42, font=(_UI_FONT, 9),
+                            bg="#fffef9", fg="#55432e", relief="flat",
+                            highlightthickness=1, highlightbackground="#dccbaa",
+                            selectbackground="#c9d9a8")
+            lb.pack(side="left", fill="y")
+            sb = ttk.Scrollbar(lstf, orient="vertical", command=lb.yview)
+            sb.pack(side="left", fill="y")
+            lb.configure(yscrollcommand=sb.set)
+            lb.bind("<<ListboxSelect>>", lambda _e, c=cat: self._on_select(c))
+            prevf = tk.Frame(page, bg="#f6efdf")
+            prevf.pack(side="left", fill="both", expand=True)
+            tk.Label(prevf, text="预览（纯英文风格词，写入①栏后可套任意主体）",
+                     font=(_UI_FONT, 9, "bold"), fg="#6e5338", bg="#f6efdf").pack(anchor="w")
+            pv = scrolledtext.ScrolledText(
+                prevf, wrap="word", font=(_UI_FONT, 9), bg="#fffef9", fg="#55432e",
+                relief="flat", highlightthickness=1, highlightbackground="#dccbaa",
+                padx=8, pady=6)
+            pv.pack(fill="both", expand=True)
+            pv.configure(state="disabled")
+            self._tabs[cat] = {"lb": lb, "pv": pv}
+
+        # 底部：操作按钮
+        bot = tk.Frame(root, bg="#f6efdf")
+        bot.pack(fill="x", pady=(10, 0))
+        tk.Button(bot, text="✅ 写入①风格栏（可合并）", font=(_UI_FONT, 10),
+                  bg="#6f9455", fg="white", relief="flat", padx=14, pady=5,
+                  command=self._insert).pack(side="left")
+        tk.Button(bot, text="📋 复制", font=(_UI_FONT, 10),
+                  bg="#efe4c9", fg="#55432e", relief="flat", padx=14, pady=5,
+                  command=self._copy).pack(side="left", padx=(8, 0))
+        tk.Button(bot, text="关闭", font=(_UI_FONT, 10),
+                  bg="#efe4c9", fg="#55432e", relief="flat", padx=14, pady=5,
+                  command=self.destroy).pack(side="right")
+        self.cnt = tk.Label(bot, text="", font=(_UI_FONT, 8),
+                            fg="#8a7a62", bg="#f6efdf")
+        self.cnt.pack(side="left", padx=(14, 0))
+
+        self._visible = {c: [] for c in self._all_cats}
+        self._refresh_list(_all=True)
+
+    def _active_cat(self):
+        idx = self.nb.index("current")
+        return self._all_cats[idx] if 0 <= idx < len(self._all_cats) else self._all_cats[0]
+
+    def _items_for(self, cat):
+        sub = self._sub_cbs[cat].get()
+        return [(e["name"], e["remark"])
+                for e in msl.book_entries(cat, sub)]
+
+    def _refresh_list(self, _all=False, cat=None):
+        cats = self._all_cats if _all else ([cat] if cat else [self._active_cat()])
+        for c in cats:
+            kw = self._searches[c].get().strip().lower()
+            items = self._items_for(c)
+            if kw:
+                items = [(n, t) for n, t in items if kw in n.lower() or kw in t.lower()]
+            self._visible[c] = items
+            lb = self._tabs[c]["lb"]
+            lb.delete(0, "end")
+            for n, _t in items:
+                lb.insert("end", n)
+        active = self._active_cat()
+        self.cnt.configure(text="%s：共 %d 条" % (active, len(self._visible.get(active, []))))
+        self._show(active, None)
+
+    def _on_select(self, cat):
+        sel = self._tabs[cat]["lb"].curselection()
+        vis = self._visible.get(cat, [])
+        self._show(cat, vis[sel[0]] if sel and sel[0] < len(vis) else None)
+
+    def _show(self, cat, item):
+        pv = self._tabs[cat]["pv"]
+        pv.configure(state="normal")
+        pv.delete("1.0", "end")
+        if item:
+            pv.insert("1.0", item[1])
+        pv.configure(state="disabled")
+
+    def _current_text(self):
+        cat = self._active_cat()
+        sel = self._tabs[cat]["lb"].curselection()
+        vis = self._visible.get(cat, [])
+        return vis[sel[0]][1] if sel and sel[0] < len(vis) else ""
+
+    def _insert(self):
+        text = self._current_text()
+        if not text:
+            messagebox.showinfo("提示", "请先选一条风格条目。", parent=self)
+            return
+        self._on_insert(text)
+        self.destroy()
+
+    def _copy(self):
+        text = self._current_text()
+        if not text:
+            messagebox.showinfo("提示", "请先选一条风格条目。", parent=self)
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status_tip = None
+        messagebox.showinfo("已复制", "已复制到剪贴板。", parent=self)
+
+
 class EngineSettingsDialog(tk.Toplevel):
     """⚙ 模型设置：选择生图引擎、配置 Agnes API Key/模型/档位。"""
 
@@ -1878,6 +2061,39 @@ class App:
 
         self.seg_style = _seg_row("① 风格提示词", "style", True,
                                   "点左区风格后自动填入，可手改", 3)
+        # 🤖 英文风格提取：粘贴任意描述 → 豆包只回「英文风格 + 分类」→ 写入①栏
+        # 只保留风格描写，不含具体人物/场景内容；复用登录态免费识别链路。
+        srow = ttk.Frame(segbox, style="Panel.TFrame")
+        srow.pack(fill="x", padx=4, pady=(3, 0))
+        self._soft("🤖 英文风格提取：", srow, panel=True).pack(side="left")
+        self.style_src = tk.Text(srow, height=2, font=(_UI_FONT, 9), wrap="word",
+                                 background=self.BG_INPUT, foreground=self.INK,
+                                 highlightthickness=1, highlightbackground=self.BORDER,
+                                 relief="flat")
+        self.style_src.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        self.style_ai_btn = ttk.Button(srow, text="🤖 提取英文风格",
+                                       style="Soft.TButton",
+                                       command=self.ai_extract_style)
+        self.style_ai_btn.pack(side="left")
+        self.style_ai_stop = ttk.Button(srow, text="⏹", width=3,
+                                        style="Soft.TButton", state="disabled",
+                                        command=lambda: self.ai_cancel(STYLE_GROUP))
+        self.style_ai_stop.pack(side="left", padx=(2, 0))
+        self.style_ai_re = ttk.Button(srow, text="🔄", width=3,
+                                      style="Soft.TButton", state="disabled",
+                                      command=lambda: self.ai_regrab(STYLE_GROUP))
+        self.style_ai_re.pack(side="left", padx=(2, 0))
+        self.style_ai_stat = ttk.Label(srow, text="", style="Panel.Soft.TLabel")
+        self.style_ai_stat.pack(side="left", padx=(6, 0))
+        # 伪板块：复用 busy/cancel/regrab/AI 线程那条链路所需的统一控件键。
+        # name 用一个隐藏 Entry 占位——seg_clear / _reset_asset_output 会遍历
+        # box_widgets 对 name 做 delete，给它独立控件避免清掉风格源输入。
+        self._style_name_stub = ttk.Entry(srow, width=1)
+        self._style_name_stub.pack_forget()
+        self.box_widgets[STYLE_GROUP] = {
+            "btn": self.style_ai_btn, "stop": self.style_ai_stop,
+            "re": self.style_ai_re, "stat": self.style_ai_stat,
+            "src": self.style_src, "tpl": None, "name": self._style_name_stub}
         self.seg_asset = _seg_row("③ 资产提示词", "asset", True,
                                   "每次识别自动清空旧内容，只回填最新一轮识别结果，可手改", 6)
         mrow = ttk.Frame(segbox, style="Panel.TFrame")
@@ -1910,6 +2126,8 @@ class App:
         ttk.Label(trow, text="✨ 提示词：").pack(side="left")
         ttk.Button(trow, text="🗑 一键清空", style="Soft.TButton",
                    command=self.clear_prompt).pack(side="left", padx=(8, 0))
+        ttk.Button(trow, text="🎬 MJ风格", style="Soft.TButton",
+                   command=self.open_mj_library).pack(side="left", padx=(8, 0))
         self.style_state = ttk.Label(trow, text="（未选风格，直接使用下方提示词）",
                                      foreground=self.INK_SOFT)
         self.style_state.pack(side="left", padx=(8, 0))
@@ -2183,7 +2401,14 @@ class App:
         self.style_preview.delete("1.0", "end")
         if style:
             remark = style["remark"] or "（该风格无提示词内容）"
-            self.style_preview.insert("1.0", remark[:160] + ("…" if len(remark) > 160 else ""))
+            note = (style.get("note") or "").strip()
+            if note:
+                self.style_preview.insert(
+                    "1.0", "中文简介：%s\n\n英文风格词（注入①栏）：\n%s"
+                    % (note, remark[:160] + ("…" if len(remark) > 160 else "")))
+            else:
+                self.style_preview.insert(
+                    "1.0", remark[:160] + ("…" if len(remark) > 160 else ""))
         else:
             self.style_preview.insert("1.0", "点击选择风格后，这里显示风格提示词预览。")
         self.style_preview.configure(state="disabled")
@@ -2205,6 +2430,33 @@ class App:
         self.status.configure(
             text="提示词已清空，可直接粘贴下一条；风格设置保持不变",
             foreground="#8a7a62")
+
+    def open_mj_library(self):
+        """🎬 MJ风格：一键定位到左区风格册的「MJ风格」大类，交互与其他风格完全一致。"""
+        try:
+            self.big_var.set("MJ风格")
+            self.small_var.set("全部")
+            self.search.set("")
+            self._on_big_change()
+            self.status.configure(
+                text="已切到左区「MJ风格」：人物/场景/道具，点选即写入①栏，再点「🔗 合并 → 提示词」出图",
+                foreground="#0a7d32")
+        except Exception as e:
+            self.log_write("[MJ风格] 定位失败：%s\n" % e)
+            messagebox.showerror("MJ风格", "定位失败：%s" % e)
+
+    def _mj_apply_style(self, text):
+        """MJ 风格册选中条目 → 写入①风格栏（不碰提示词框），走「🔗 合并 → 提示词」
+        链路与③栏资产一起进生图；勾选状态自动打开。"""
+        if not hasattr(self, "seg_style"):
+            return
+        self.seg_style.delete("1.0", "end")
+        self.seg_style.insert("1.0", text)
+        self.seg_use["style"].set(True)
+        self.status.configure(
+            text="已从 MJ 风格册写入①栏，点「🔗 合并 → 提示词」即可与资产一起出图",
+            foreground="#0a7d32")
+        self.log_write("[MJ风格册] 已写入①风格栏（%d 字），待合并出图\n" % len(text))
 
     def update_style_state(self):
         if self.current_style and self.use_style.get():
@@ -2612,6 +2864,68 @@ class App:
                                bool(self.ai_headless.get()), shared),
                          daemon=True).start()
 
+    def ai_extract_style(self):
+        """🤖 英文风格提取：把粘贴的描述发给豆包，只回「英文风格 + 分类」。
+
+        与板块资产识别走同一条登录态链路（免费）；结果只保留风格描写，
+        写入①风格提示词栏，不含任何具体人物/场景内容。
+        """
+        group = STYLE_GROUP
+        self._ai_cleanup_zombie(group)
+        if group in self._ai_busy_groups:
+            self.log_write("[风格提取] 英文风格识别进行中，请稍候…\n")
+            return
+        shared = bool(getattr(self, "ai_shared", None) and self.ai_shared.get())
+        if shared and getattr(self, "running", False):
+            messagebox.showwarning(
+                "英文风格提取",
+                "正在生图：共用账号模式下识别与生图不能同时进行。\n"
+                "请等生成完成，或取消勾选「与生图共用账号」。", parent=self.root)
+            return
+        text = self.style_src.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo(
+                "英文风格提取",
+                "请先在上方「🤖 英文风格提取」输入框粘贴一段描述"
+                "（人物/场景/道具/参考图文字均可）。\n\n"
+                "豆包会只抽取其中的视觉风格，回你一段英文风格词 + 分类，"
+                "不含具体人物或场景描写。", parent=self.root)
+            return
+        pool_name = self.account_cb.get() or "默认"
+        ai_sel = self.ai_account_cb.get() if hasattr(self, "ai_account_cb") else ""
+        chosen = pool_name if ai_sel in ("", "跟随账号池") else ai_sel
+        account = "" if chosen == "默认" else chosen
+        specs = ax.STYLE_SPECS
+        min_fields = 1
+        try:
+            catalog = msl.catalog_text()
+        except Exception:
+            catalog = ""
+        prompt = ax.build_style_prompt(text, catalog=catalog)
+        queued = bool(self._ai_busy_groups)
+        self._ai_mark_busy(group)
+        self._ai_cancel_set.discard(group)
+        self._ai_last_job[group] = {
+            "prompt": prompt, "specs": list(specs), "min_fields": min_fields,
+            "account": account, "src": text,
+            "headless": bool(self.ai_headless.get()), "shared": shared}
+        try:
+            self.style_ai_btn.configure(state="disabled")
+            self.style_ai_stop.configure(state="normal")
+            self.style_ai_re.configure(state="disabled")
+        except Exception:
+            pass
+        self.style_ai_stat.configure(text="排队中…" if queued else "识别中…")
+        self.status.configure(
+            text="🤖 豆包英文风格提取中（只回风格+分类）…", foreground="#6b3fa0")
+        self.log_write("\n[风格提取] 已投递（账号 %s，%d 字描述%s）：只回英文风格+分类，"
+                       "不含主体/场景…\n" % (
+                           account or "默认", len(text), "，已排队" if queued else ""))
+        threading.Thread(target=self._ai_extract_worker,
+                         args=(prompt, specs, min_fields, account, group, text,
+                               bool(self.ai_headless.get()), shared),
+                         daemon=True).start()
+
     def ai_cancel(self, group, _q_items=None):
         """⏹ 取消该板块识别：中断正在进行的抓取，或让排队任务直接跳过。
 
@@ -2954,6 +3268,69 @@ class App:
                                 _acc, _grp, _src)))
                 except Exception:
                     pass
+
+    def _apply_style_fields(self, got, err_kind, raw, code, account, group, src=""):
+        """主线程：英文风格提取结果 → 写入①风格栏（只风格，不含主体）。"""
+        self._ai_mark_idle(group)
+        try:
+            self.style_ai_btn.configure(state="normal")
+            self.style_ai_stop.configure(state="disabled")
+            self.style_ai_re.configure(state="normal")
+        except Exception:
+            pass
+        if not got:
+            if err_kind == "cancelled":
+                self.style_ai_stat.configure(text="已取消")
+                self.status.configure(text="英文风格提取已取消", foreground="#8a7a62")
+                self.log_write("[风格提取] 已取消。若豆包已回复，点「🔄」直接抓取。\n")
+                return
+            tips = {
+                "not_logged_in": "账号登录态已失效，请在弹出的浏览器窗口扫码登录后再试。",
+                "login_scan_timeout": "扫码登录超时，请再点一次重试。",
+                "captcha": "豆包弹出人机验证，请在浏览器窗口完成验证后重试。",
+                "send_failed": "指令发送失败（登录会话可能失效），请再点一次重试。",
+                "login_recovered": "登录态已恢复，请再点一次重试。",
+                "no_input": "没找到豆包输入框，界面可能改版（把日志发开发者）。",
+                "timeout": "等待豆包回复超时，请重试或检查网络。",
+                "parse_empty": "没能从豆包回复里解析出风格。原文已存 ai_last_reply.txt，"
+                               "发给开发者可定位。",
+                "empty_fields": "豆包返回了空模板——通常是页面未登录或描述没送达，请重试。",
+                "exception": "识别过程出错（浏览器/网络，已自动重试仍失败）。",
+            }
+            msg = tips.get(err_kind, "未识别到有效风格，请确认账号已登录、豆包能对话。")
+            if err_kind == "exception" and (raw or "").strip():
+                msg += "\n\n异常详情：\n" + str(raw).strip()[:300]
+            self.style_ai_stat.configure(text="✗ 失败，可重试")
+            self.status.configure(text="英文风格提取失败", foreground="#b06a2c")
+            self.log_write("[风格提取] 失败（%s）：%s\n" % (err_kind or "unknown", msg))
+            if not getattr(self, "selftest_mode", False):
+                messagebox.showwarning("英文风格提取", msg, parent=self.root)
+            return
+
+        cat = str(got.get("分类") or "").strip()
+        style = str(got.get("英文风格") or "").strip()
+        if not style:
+            self.style_ai_stat.configure(text="✗ 未解析到风格")
+            self.log_write("[风格提取] 回复里没有英文风格字段，原文存 ai_last_reply.txt。\n")
+            return
+        # 写入①风格提示词栏（覆盖旧内容，风格可随时手改）；只英文风格词
+        self.seg_style.delete("1.0", "end")
+        self.seg_style.insert("1.0", style)
+        self.seg_use["style"].set(True)
+        self.style_ai_stat.configure(text="✓ 已写入①栏")
+        self.status.configure(
+            text="🤖 英文风格已提取（%s）→ 已写入①栏，点「🔗 合并 → 提示词」出图"
+                 % (cat or "未分类"), foreground="#6b3fa0")
+        self.log_write("\n[风格提取] 完成：分类「%s」｜英文风格 %d 字 → 已写入①栏\n"
+                       "        %s\n" % (cat or "未分类", len(style), style[:200]))
+        for key, val in got.items():
+            self.log_write("        %s：%s\n" % (key, str(val)[:120]))
+        if not getattr(self, "selftest_mode", False):
+            messagebox.showinfo(
+                "英文风格提取完成",
+                "分类：%s\n\n英文风格（已写入①风格栏）：\n%s\n\n"
+                "只含风格描写，可直接套用任意主体；点「🔗 合并 → 提示词」出图。" % (
+                    cat or "未分类", style[:400]), parent=self.root)
 
     def _apply_ai_fields(self, got, err_kind, raw, code, account, group, src=""):
         """主线程：把 AI 字段写进板块缓存并组装进③栏；失败给出明确提示。"""
@@ -3334,7 +3711,10 @@ class App:
                                 "自动重启失败（%s）。\n请手动关闭工具后重新打开。"
                                 % exc, parent=self.root)
                 elif tag == "ai_done":
-                    self._apply_ai_fields(*payload)
+                    if len(payload) >= 6 and payload[5] == STYLE_GROUP:
+                        self._apply_style_fields(*payload)
+                    else:
+                        self._apply_ai_fields(*payload)
                 elif tag == "ai_pref":
                     # AI 线程请求改后台模式开关（主线程执行，tk 变量安全）
                     try:
@@ -4167,7 +4547,8 @@ def main():
         assert resolve_output_dir("Z:/不存在的目录_xyz") == RESULTS
         assert resolve_output_dir(str(RESULTS)) == RESULTS.resolve()
         assert app.output_entry.get() == str(app.output_dir)
-        assert len(app.styles) == 275, "style count=%d" % len(app.styles)
+        # 275 原始风格 + 465 条 MJ 纯风格（并入左区「MJ风格」大类）
+        assert len(app.styles) == 740, "style count=%d" % len(app.styles)
         assert sum(1 for s in app.styles
                    if style_category(s["name"])[0] == "场景风格") == 24
         assert sum(1 for s in app.styles
@@ -4178,7 +4559,9 @@ def main():
         app.big_var.set("华丽幻想")
         app._on_big_change()
         assert app.style_list.size() == 9, "华丽幻想 count=%d" % app.style_list.size()
-        # 真人 61 + 真人古代风格 + 现代真人风格（早期无前缀，已归入）= 63
+        # MJ 纯风格已并入左区「MJ风格」大类（中文简介 + 英文注入）
+        assert "MJ风格" in STYLE_BIGS
+        # 真人 61 + 古代/现代无前缀归入 2 = 63
         app.big_var.set("真人")
         app._on_big_change()
         assert app.style_list.size() == 63, "真人 count=%d" % app.style_list.size()
@@ -4196,7 +4579,7 @@ def main():
         assert app.style_list.size() == 11, "真人·古代宫廷 count=%d" % app.style_list.size()
         app.small_var.set("全部")
         app.refresh_styles()
-        assert app.style_list.size() == 63
+        assert app.style_list.size() == 63  # 真人 61 + 无前缀归入 2
         # 账号池断言
         assert app.account_cb.get() == "默认", app.account_cb.get()
         assert app._account_list()[0] == "默认"
@@ -4277,7 +4660,7 @@ def main():
         # 剧集资产：模式切换 + 三板块 UI 断言
         app.mode.set("drama")
         app.switch_mode()
-        assert set(app.box_widgets) == {"人物", "场景", "道具"}
+        assert set(app.box_widgets) == {"人物", "场景", "道具", STYLE_GROUP}
         assert app._box_kind("人物") == "character"
         assert app._box_kind("场景") == "scenesheet"
         assert app._box_kind("道具") == "propsheet"
@@ -4505,6 +4888,64 @@ def main():
                 pass
         # send_failed 修复：发送确认改为查 send_message 消息气泡 DOM
         assert "send_message" in open(wg.__file__, encoding="utf-8").read()
+        # MJ 纯风格：并入左区风格册（人物/场景/道具），中文名显示 + 英文注入
+        assert msl.book_cats() == ["人物", "场景", "道具"]
+        assert all(len(msl.book_flat(c)) >= 100 for c in msl.book_cats())
+        assert all(len(msl.book_subcats(c)) >= 8 for c in msl.book_cats())
+        assert callable(app.open_mj_library)
+        assert "MJ风格" in STYLE_BIGS
+        _mj_rows = [s for s in app.styles if s["id"].startswith("mjb-")]
+        assert len(_mj_rows) == len(msl.book_style_items()) == 465
+        assert all(style_category(s["name"])[0] == "MJ风格" for s in _mj_rows)
+        assert all("【MJ风格·" in s["name"] and re.search(r"[\u4e00-\u9fff]", s["name"])
+                   for s in _mj_rows)
+        assert all(re.search(r"[a-zA-Z]", s["remark"]) for s in _mj_rows)
+        assert not [s for s in app.styles if s["id"].startswith("local-mj")]
+        # 风格册条目只含纯风格词，不含具体人物/场景主体词
+        _book_bad = re.compile(r"\b(woman|man|girl|boy|person|people|character|"
+                               r"temple|palace|courtyard|forest|mountain|river)\b", re.I)
+        assert not [e for e in msl.book_flat() if _book_bad.search(e["name"])]
+        # 左区交互：大类→小类选中→写入①栏参与合并（与其他风格同款链路），不碰提示词框
+        app.big_var.set("MJ风格"); app._on_big_change()
+        assert app.style_list.size() == 465
+        app.small_var.set("人物"); app.refresh_styles()
+        assert app.style_list.size() == 152
+        app.follow_style.set(True)
+        app.style_list.selection_clear(0, "end")
+        app.style_list.selection_set(0)
+        app.seg_style.delete("1.0", "end")
+        app.prompt.delete("1.0", "end")
+        app.on_style_select()
+        assert msl.book_flat("人物")[0]["remark"] in app.seg_style.get("1.0", "end")
+        assert app.prompt.get("1.0", "end").strip() == ""
+        assert app.seg_use["style"].get()
+        # 工具栏按钮：一键定位左区 MJ 大类
+        app.small_var.set("全部"); app.refresh_styles()
+        app.big_var.set("真人"); app._on_big_change()
+        app.open_mj_library()
+        assert app.big_var.get() == "MJ风格" and app.style_list.size() == 465
+        app.big_var.set("真人"); app._on_big_change()
+        # 纯风格库 + 英文风格智能识别：数据/提示词/解析/入口全在位
+        assert len(msl.STYLE_LIB) == 12 and len(msl.flat_list()) >= 150
+        assert all(len(v) >= 10 for v in msl.STYLE_LIB.values())
+        assert len(msl.STYLE_RECIPES) >= 8 and len(msl.EXTRACT_TPL) >= 3
+        # 纯风格条目不得含具体人物/场景主体词（词边界精确匹配，不误伤
+        # manga/romantic/human 等词内子串与 street photography 这类风格名）
+        _bad = re.compile(r"\b(woman|man|girl|boy|person|people|character|"
+                          r"temple|palace|courtyard|forest|mountain|river)\b", re.I)
+        assert not [e for e in msl.flat_list() if _bad.search(e["name"])]
+        assert callable(app.ai_extract_style) and callable(app._apply_style_fields)
+        assert STYLE_GROUP in app.box_widgets
+        assert "src" in app.box_widgets[STYLE_GROUP] and \
+            app.box_widgets[STYLE_GROUP]["src"] is app.style_src
+        _sp = ax.build_style_prompt("暖色逆光的古装女子", catalog=msl.catalog_text())
+        assert "英文风格" in _sp and "绝对禁止" in _sp
+        _style_got = ax.parse_style_reply(
+            '{"分类":"光影","英文风格":"golden hour lighting, rim lighting"}')
+        app.seg_style.delete("1.0", "end")
+        app._apply_style_fields(_style_got, "", "", 0, "", STYLE_GROUP, "")
+        assert "golden hour" in app.seg_style.get("1.0", "end")
+        assert STYLE_GROUP not in app._ai_busy_groups
         # 合并兜底重组：人物板块 ③栏停留旧版式（standard）文本 + 当前选特写
         # 版式 → seg_merge 触发前自动按当前版式重组；③栏已是当前版式则不动
         app.layout_cb_index.set(0)
