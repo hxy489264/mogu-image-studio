@@ -75,7 +75,9 @@ jobs:
           name: 生图工坊 · 代理版 macOS（Apple Silicon）
           body: |
             代理版 macOS 安装包（配置清空，首次运行自行填 Key）。
-            包含全部引擎修复 + TT Image 2.6 参数修复 + 闪退诊断日志 + 在线补丁。
+            v1.0.2 当前版本：全部引擎修复 + TT Image 2.6 参数修复 + 闪退诊断日志 + 在线补丁
+            + MJ 纯风格册（人物/场景/道具，中文简介，并入左区风格册可直接合并出图）
+            + 英文风格智能识别（豆包只回英文风格词，不含具体人物/场景）。
 
             **适用：Apple Silicon（M1/M2/M3/M4）芯片** → ShengtuStudio-Agent-macOS-arm64.zip
 
