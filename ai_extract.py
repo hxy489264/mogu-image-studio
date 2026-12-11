@@ -74,6 +74,89 @@ def build_prompt(text: str, field_specs, tpl_label: str = "",
     return head
 
 
+# ---------------- 纯英文风格提取（只回风格 + 分类，不含主体/场景） ----------------
+
+# 发给豆包的字段：只要「分类」+「英文风格描写」，全部英文值（分类给中文类名便于归类展示）
+STYLE_FIELDS = [
+    ("分类", "风格大类（从给定目录选一个最贴切的中文类名）"),
+    ("英文风格", "纯英文风格描写短语串，逗号分隔，只含风格维度词"),
+]
+STYLE_SPECS = [(k, lab, "") for k, lab in STYLE_FIELDS]
+
+_STYLE_HEAD = (
+    "你是视觉逆向工程师。任务：从用户描述里只抽取【可复用的视觉风格】，"
+    "输出严格 JSON。\n\n"
+    "硬性规则：\n"
+    "1. 只输出一个 JSON 对象，键只有「分类」「英文风格」两个，不要解释寒暄。\n"
+    "2.「分类」必须从下面的风格大类里选一个最贴切的中文类名。\n"
+    "3.「英文风格」必须是英文风格词串（逗号分隔），只保留画风媒介、光影、"
+    "色彩调色、镜头景别、构图、质感材质、氛围情绪、画质这八类风格词。\n"
+    "4. 【绝对禁止】输出任何具体人物、角色、长相、服装、动作、场景、地点、"
+    "建筑、物件、剧情描写——只写风格，不写主体。描述里出现主体词也要忽略掉。\n"
+    "5. 风格词要具体可复现（如 golden hour lighting / teal and orange color "
+    "grading / 85mm lens look / shallow depth of field），不要用 beautiful / "
+    "nice / good 这类空泛形容词。\n"
+    "6. 宁可少而准，不要堆砌互相冲突的风格词；同一维度只给一个主词。\n\n"
+)
+
+
+def build_style_prompt(text: str, catalog: str = "") -> str:
+    """构造「纯英文风格 + 分类」提取指令。
+
+    catalog：mj_style_lib.catalog_text() 给出的分类→英文示例词速查，
+    提供后豆包能把描述里的风格映射到工具库里的标准英文词。
+    """
+    head = _STYLE_HEAD
+    head += "风格大类目录：画风媒介 / 摄影电影 / 光影 / 色彩调色 / 镜头景别 / " \
+            "构图 / 质感材质 / 氛围情绪 / 画质细节 / 东方国风 / 渲染技术 / 胶片相机\n\n"
+    if str(catalog or "").strip():
+        head += "英文风格词速查（优先从这些词里选）：\n%s\n\n" % catalog.strip()
+    head += "用户描述：\n\"\"\"\n%s\n\"\"\"\n\n" % str(text or "").strip()
+    head += ("现在输出 JSON（只输出 JSON 本身，不要 markdown 代码块标记以外的任何内容）：")
+    return head
+
+
+def parse_style_reply(reply: str) -> dict:
+    """解析豆包回复 → {"分类": 中文类名, "英文风格": 英文词串}。"""
+    got = parse_reply(reply, STYLE_SPECS)
+    # 分类容错：把英文/别名归到标准中文大类
+    cat = (got.get("分类") or "").strip()
+    if cat:
+        got["分类"] = norm_style_category(cat)
+    return got
+
+
+_STYLE_CAT_ALIAS = {
+    "medium": "画风媒介", "art style": "画风媒介", "art": "画风媒介",
+    "photography": "摄影电影", "cinematic": "摄影电影", "film": "摄影电影",
+    "lighting": "光影", "light": "光影",
+    "color": "色彩调色", "color grading": "色彩调色", "colour": "色彩调色",
+    "camera": "镜头景别", "framing": "镜头景别", "composition": "构图",
+    "texture": "质感材质", "material": "质感材质",
+    "mood": "氛围情绪", "atmosphere": "氛围情绪", "emotion": "氛围情绪",
+    "quality": "画质细节", "detail": "画质细节",
+    "oriental": "东方国风", "chinese": "东方国风", "guofeng": "东方国风",
+    "render": "渲染技术", "3d": "渲染技术",
+    "film stock": "胶片相机", "camera gear": "胶片相机",
+}
+_STYLE_CATS = ["画风媒介", "摄影电影", "光影", "色彩调色", "镜头景别", "构图",
+               "质感材质", "氛围情绪", "画质细节", "东方国风", "渲染技术", "胶片相机"]
+
+
+def norm_style_category(cat: str) -> str:
+    """分类值归一到标准中文大类；未知则原样保留。"""
+    s = str(cat or "").strip()
+    if s in _STYLE_CATS:
+        return s
+    low = s.lower().strip()
+    if low in _STYLE_CAT_ALIAS:
+        return _STYLE_CAT_ALIAS[low]
+    for key, val in _STYLE_CAT_ALIAS.items():
+        if key in low:
+            return val
+    return s
+
+
 # ---------------- 回复解析 ----------------
 
 _FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
@@ -281,6 +364,23 @@ def _selftest():
 
     # 6) 垃圾回复
     assert parse_reply("抱歉我无法完成", specs) == {}
+
+    # 7) 纯英文风格提取：提示词含风格词速查+绝对禁止主体规则
+    sp = build_style_prompt("一位古装女子在庭院弹琴，暖色逆光，浅景深",
+                            catalog="光影: golden hour lighting | rim lighting")
+    assert "英文风格" in sp and "分类" in sp and "golden hour lighting" in sp
+    assert "绝对禁止" in sp and "85mm" in sp
+    # 解析：围栏 + 英文风格 + 分类（英文别名归一到中文大类）
+    sr = parse_style_reply('```json\n{"分类":"Lighting","英文风格":"golden hour lighting, '
+                           'rim lighting, shallow depth of field, 85mm lens look"}\n```')
+    assert sr["分类"] == "光影" and "golden hour" in sr["英文风格"], sr
+    sr2 = parse_style_reply('{"分类":"东方国风","英文风格":"Chinese ink wash painting, '
+                            'xuan paper texture, negative space"}')
+    assert sr2["分类"] == "东方国风" and "ink wash" in sr2["英文风格"], sr2
+    # 分类容错
+    assert norm_style_category("cinematic") == "摄影电影"
+    assert norm_style_category("色彩调色") == "色彩调色"
+    assert norm_style_category("xxx") == "xxx"
 
     return True
 
