@@ -247,6 +247,98 @@ PROMPTS = {
     ],
 }
 
+# ---------------------------------------------------------------- MJ 独立风格模块
+# 单一数据源：左区风格库「MJ风格」大类 与 独立 MJ 面板 都从这里读取，
+# 保证两处内容永远同步。人物 = 客户 docx 真人7 + 漫剧3（原文逐字）；
+# 场景 = 客户 docx 场景4（原文逐字）；道具 = 按 docx 文风整理的道具提示词。
+PROP_PROMPTS = [
+    {
+        "name": "仙侠长剑·霜寒神兵（冷蓝反光）",
+        "text": ("Cinematic prop product shot of an ancient Chinese immortal hero's long sword, "
+                 "full blade laid diagonally across a dark weathered stone slab. Slide-shaped steel "
+                 "blade with fine frost-blue gradient temper lines, razor sharp edge catching a cold "
+                 "rim light, intricate silver cloud and mountain engraving along the fuller, a small "
+                 "jade pommel with braided crimson silk tassel. Faint blue glowing runes etched into "
+                 "the blade surface, tiny ice particles drifting around the guard. Low angle close-up, "
+                 "shallow depth of field, deep charcoal background with soft mist, rim lighting from "
+                 "upper left, cool blue and warm amber contrast, photorealistic metal reflections, "
+                 "ARRI Alexa 35, 85mm macro lens, ultra detailed 8K, physically based rendering. "
+                 "Negative Prompt: cartoon, anime, 3D render, plastic texture, modern objects, text, "
+                 "watermark, blurry, deformed blade, extra edges"),
+    },
+    {
+        "name": "古风玉佩·缠金珐琅（静物微距）",
+        "text": ("Cinematic macro still life of an ancient Chinese jade pendant ornament, centrally "
+                 "composed on muted dark silk fabric. Translucent celadon green jade carved into a "
+                 "cloud-and-dragon motif, fine natural stone veins and subtle internal fractures, "
+                 "wrapped with thin gilded filigree wire and tiny red coral beads, a hand-knotted "
+                 "deep crimson silk cord. Soft window light from upper left, gentle golden rim light "
+                 "along the jade edge, shallow depth of field, creamy bokeh, dust motes in the light "
+                 "beam. 100mm macro lens look, museum artifact photography, ultra realistic texture, "
+                 "subtle 35mm film grain, warm neutral grading, photorealistic 8K. "
+                 "Negative Prompt: modern jewelry, plastic, glass fake jade, oversaturated, text, "
+                 "watermark, harsh flash, blurry, extra strings"),
+    },
+    {
+        "name": "青瓷茶具·江南案头（自然窗光）",
+        "text": ("Cinematic still life of a traditional Jiangnan tea set arranged on an aged wooden "
+                 "tea table near a lattice window. A celadon glazed teapot and three small tea cups "
+                 "with crackle glaze, faint steam rising from warm tea, a bamboo tea scoop and a "
+                 "small ceramic water jar beside them. Soft afternoon window light casting delicate "
+                 "lattice shadows across the table, dust particles glowing in the light, weathered "
+                 "wood grain, a single sprig of green leaves. Muted natural palette, calm meditative "
+                 "mood, shallow depth of field, 50mm lens, Canon EOS R5, documentary product "
+                 "photography, ultra realistic, subtle film grain, no people, no text, no watermark, "
+                 "no modern objects"),
+    },
+    {
+        "name": "鎏金宫灯·夜色微光（悬浮道具）",
+        "text": ("Cinematic product shot of an ornate ancient Chinese palace lantern floating in a "
+                 "dark night void. Octagonal carved wooden frame with gilded cloud motifs, crimson "
+                 "silk panels glowing warm amber from within, dangling gold tassels and small jade "
+                 "pendants swaying gently. Intricate carved brackets, peeling aged lacquer texture, "
+                 "warm lantern light spilling onto the surrounding darkness, faint floating embers, "
+                 "soft volumetric glow, deep blue-black background. Medium close-up, slight low "
+                 "angle, shallow depth of field, 50mm lens, ARRI Alexa, high-end Chinese fantasy "
+                 "game prop render, physically based rendering, ultra detailed 8K, photorealistic. "
+                 "Negative Prompt: modern electric lamp, neon, text, watermark, overexposed, plastic, "
+                 "cartoon, deformed frame"),
+    },
+]
+
+
+def _build_mj_styles():
+    """按 人物/场景/道具 三类构造风格条目（docx 原文逐字复用）。"""
+    styles = {"人物": [], "场景": [], "道具": []}
+    for it in PROMPTS["真人"] + PROMPTS["漫剧"]:
+        styles["人物"].append({
+            "name": "【MJ风格·人物】" + it["name"], "remark": it["text"],
+            "source": "客户docx原文"})
+    for it in PROMPTS["场景"]:
+        styles["场景"].append({
+            "name": "【MJ风格·场景】" + it["name"], "remark": it["text"],
+            "source": "客户docx原文"})
+    for it in PROP_PROMPTS:
+        styles["道具"].append({
+            "name": "【MJ风格·道具】" + it["name"], "remark": it["text"],
+            "source": "MJ整理"})
+    return styles
+
+
+MJ_STYLES = _build_mj_styles()
+MJ_CATS = ["人物", "场景", "道具"]
+
+
+def mj_style_list():
+    """扁平风格列表，供左区风格库注入（id/name/remark 结构与 styles.json 一致）。"""
+    out = []
+    for cat in MJ_CATS:
+        for i, it in enumerate(MJ_STYLES[cat], 1):
+            out.append({"id": "mj-%s-%02d" % (cat, i),
+                        "name": it["name"], "remark": it["remark"]})
+    return out
+
+
 # ---------------------------------------------------------------- MJ 词库
 WORDS = {
     "镜头景别": [
@@ -338,4 +430,6 @@ if __name__ == "__main__":
     n = sum(len(v) for v in PROMPTS.values())
     print("PROMPTS:", n, "条 | 真人", len(PROMPTS["真人"]),
           "漫剧", len(PROMPTS["漫剧"]), "场景", len(PROMPTS["场景"]))
+    print("MJ_STYLES:", {c: len(v) for c, v in MJ_STYLES.items()},
+          "| flat:", len(mj_style_list()))
     print("WORDS groups:", list(WORDS), "| RECIPES:", len(RECIPES))
